@@ -1,0 +1,21 @@
+/// `program`: the program that `tests/` kills and races. It has a package of its own, because Blood takes a package that
+/// another one uses for a library, and gives its `main` no access to the computer.
+Package {
+    name: "program"
+    src: "."
+    entry: "main.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    // It declares no C function of its own. Without this line its helpers could not use the outbox over SQLite.
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "examples", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "owed", caps: [.Clock, .Scheduler] }
+        Dep { name: "owed.sql", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

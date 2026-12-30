@@ -1,0 +1,10 @@
+namespace probe
+
+/// How many bytes SQLite's files at `path` have.
+fn used(path: str) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for end in ["", "-wal", "-shm"] { sum += size("$path$end") ?? 0 }
+    sum
+}
+
+fn size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.len }

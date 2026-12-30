@@ -1,0 +1,364 @@
+/// The rules as a model of its own, written without the code's functions, and the real code on a real SQLite file that
+/// has to agree with it after every step.
+namespace owed
+
+@derive(Copy, Eq, Hash, Show, verify.Statechart)
+enum Phase {
+    @verify.Statechart(initial: true)
+    Ready,
+    Approve,
+    Out,
+    Unclear,
+    Stuck,
+    @verify.Statechart(terminal: true)
+    Done,
+    @verify.Statechart(terminal: true)
+    Dropped,
+}
+
+/// What the program holds in memory only.
+@derive(Copy, Eq, Hash, Show)
+enum Mind { Empty, Claimed, Worked, Refused, Lost, Told }
+
+@derive(Copy, Eq, Hash, Show)
+enum Owes { Program, Person, Nobody }
+
+@derive(Copy, Eq, Hash, Show, verify.Statechart)
+struct Spot {
+    @verify.Statechart(phase: true)
+    phase: Phase,
+    told: bool,
+    tries: u8,
+    maybe: bool,
+    mind: Mind,
+    /// How often it really happened, and how often a person has allowed it.
+    happened: u8,
+    allowed: u8,
+    /// A person has heard of the item as it is now, or has said that it arrived.
+    heard: bool,
+    vouched: bool,
+    owes: Owes,
+}
+
+@derive(Copy, Eq, Hash)
+enum Move { Claim, ActWorks, ActRefused, ActLostAfter, ActLostBefore, Save, Die, TimeUp, Notify, MarkTold, Yes, No, Arrived }
+
+/// The faults that each guard is there for. `None` is the design.
+@derive(Copy, Eq, Show)
+enum Fault { None, ActBeforeClaim, ForgetTheClaim, GuessNo, GuessYes, ForgetMaybe, ForgetToTell, TellAfterMark }
+
+@derive(Copy)
+struct Rules { twice: Twice, first: Phase, fault: Fault }
+
+const MOST: u8 = 2
+
+fn owes_of(p: Phase, told: bool) -> Owes {
+    match p {
+        Phase.Ready => Owes.Program,
+        Phase.Out => Owes.Program,
+        Phase.Done => Owes.Nobody,
+        Phase.Dropped => Owes.Nobody,
+        _ => if told { Owes.Person } else { Owes.Program },
+    }
+}
+
+fn to(s: Spot, p: Phase) -> Spot {
+    let n = s
+    n.phase = p
+    n.told = false
+    n.heard = false
+    n.owes = owes_of(p, false)
+    n
+}
+
+fn mind(s: Spot, m: Mind) -> Spot { let n = s; n.mind = m; n }
+
+/// Unknown is unknown: a harmless item is tried again while tries are left, and a harmful one goes to a person.
+fn unclear(r: Rules, s: Spot) -> Spot {
+    if r.fault == Fault.GuessNo { return to(s, Phase.Ready) }
+    if r.fault == Fault.GuessYes { return to(s, Phase.Done) }
+    let n = s
+    if r.fault != Fault.ForgetMaybe { n.maybe = true }
+    if r.twice == Twice.Harmless && s.tries < MOST { to(n, Phase.Ready) } else { to(n, Phase.Unclear) }
+}
+
+fn waits(p: Phase) -> bool { p == Phase.Approve || p == Phase.Unclear || p == Phase.Stuck }
+
+fn happened(s: Spot, m: Mind) -> Spot { let n = mind(s, m); n.happened = std.num.min(s.happened + 1, 4); n }
+
+fn next(r: Rules, s: Spot, a: Move) -> Option<Spot> {
+    let idle = s.mind == Mind.Empty
+    match a {
+        Move.Claim => if idle && s.phase == Phase.Ready {
+            let n = if r.fault == Fault.ActBeforeClaim { s } else { to(s, Phase.Out) }
+            n.tries = std.num.min(s.tries + 1, MOST)
+            .Some(mind(n, Mind.Claimed))
+        } else { .None },
+        Move.ActWorks => if s.mind == Mind.Claimed { .Some(happened(s, Mind.Worked)) } else { .None },
+        Move.ActRefused => if s.mind == Mind.Claimed { .Some(mind(s, Mind.Refused)) } else { .None },
+        Move.ActLostAfter => if s.mind == Mind.Claimed { .Some(happened(s, Mind.Lost)) } else { .None },
+        Move.ActLostBefore => if s.mind == Mind.Claimed { .Some(mind(s, Mind.Lost)) } else { .None },
+        Move.Save => {
+            let n = mind(s, Mind.Empty)
+            let mine = s.phase == Phase.Out || r.fault == Fault.ActBeforeClaim
+            match s.mind {
+                // Late, after the limit: that it worked still counts, unless another try is on its way.
+                Mind.Worked => .Some(if mine || s.phase == Phase.Ready || waits(s.phase) { to(n, Phase.Done) } else { n }),
+                Mind.Refused => .Some(if !mine { n } else if s.tries < MOST { to(n, Phase.Ready) } else { to(n, if s.maybe { Phase.Unclear } else { Phase.Stuck }) }),
+                Mind.Lost => .Some(if mine { unclear(r, n) } else { n }),
+                _ => .None,
+            }
+        },
+        Move.Die => if idle { .None } else { .Some(mind(s, Mind.Empty)) },
+        // The limit has passed. An act gives up before that, so nobody is between the claim and the act any more.
+        Move.TimeUp => if s.phase == Phase.Out && s.mind != Mind.Claimed && r.fault != Fault.ForgetTheClaim { .Some(unclear(r, s)) } else { .None },
+        Move.Notify => if idle && waits(s.phase) && !s.told && r.fault != Fault.ForgetToTell {
+            let n = mind(s, Mind.Told)
+            if r.fault == Fault.TellAfterMark { n.told = true; n.owes = Owes.Person } else { n.heard = true }
+            .Some(n)
+        } else { .None },
+        Move.MarkTold => if s.mind == Mind.Told {
+            let n = mind(s, Mind.Empty)
+            if r.fault == Fault.TellAfterMark { n.heard = true } else if waits(s.phase) && s.heard { n.told = true; n.owes = Owes.Person }
+            .Some(n)
+        } else { .None },
+        // One more yes is enough to see what it does, and it keeps the model finite.
+        Move.Yes => if waits(s.phase) && s.heard && s.allowed < 2 {
+            let n = to(s, Phase.Ready)
+            n.tries = 0
+            n.allowed = s.allowed + 1
+            .Some(n)
+        } else { .None },
+        Move.No => if waits(s.phase) && s.heard { .Some(to(s, Phase.Dropped)) } else { .None },
+        Move.Arrived => if s.phase == Phase.Unclear && s.heard { let n = to(s, Phase.Done); n.vouched = true; .Some(n) } else { .None },
+    }
+}
+
+fn moves() -> Vec<Move> { [Move.Claim, Move.ActWorks, Move.ActRefused, Move.ActLostAfter, Move.ActLostBefore, Move.Save, Move.Die, Move.TimeUp, Move.Notify, Move.MarkTold, Move.Yes, Move.No, Move.Arrived] }
+
+fn start(r: Rules) -> Spot {
+    Spot { phase: r.first, told: false, tries: 0, maybe: false, mind: Mind.Empty, happened: 0, allowed: if r.first == Phase.Approve { 0 } else { 1 }, heard: false, vouched: false, owes: Owes.Program }
+}
+
+impl verify.Model<Spot, Move> for Rules {
+    fn init(m: Self, mut out: Vec<Spot>) { out.push(start(m)) }
+    fn actions(m: Self, s: Spot, mut out: Vec<Move>) {
+        for a in moves() { if next(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: Spot, a: Move) -> Option<Spot> { next(m, s, a) }
+    /// Nothing is owed and wrong at the same time.
+    fn check(m: Self, s: Spot, mut broken: Vec<verify.FailureId>) {
+        let bad: Vec<str> = []
+        if s.happened > 0 && s.allowed == 0 { bad.push("it happened without a yes") }
+        if m.twice == Twice.Harmful && s.happened > s.allowed { bad.push("it happened again by itself") }
+        if s.phase == Phase.Done && s.happened == 0 && !s.vouched { bad.push("it says done, and it never happened") }
+        if s.owes == Owes.Person && !s.heard { bad.push("it waits for a person who never heard of it") }
+        if s.phase == Phase.Stuck && s.happened > 0 { bad.push("it says that it failed, and it happened") }
+        let stands = s.owes == Owes.Program && s.mind == Mind.Empty
+        if stands && !(next(m, s, Move.Claim) is .Some(_)) && !(next(m, s, Move.TimeUp) is .Some(_)) && !(next(m, s, Move.Notify) is .Some(_)) { bad.push("the program owes it, and does nothing") }
+        for b in bad { broken.push(verify.FailureId.invariant(b, verify.FailureKind.Custom("owed_and_wrong"))) }
+    }
+}
+
+impl verify.Named<Move> for Rules {
+    fn action_name(_m: Self, a: Move) -> str {
+        match a {
+            Move.Claim => "save the claim", Move.ActWorks => "it works", Move.ActRefused => "it is refused",
+            Move.ActLostAfter => "it happens and the answer is lost", Move.ActLostBefore => "it is lost on the way",
+            Move.Save => "save the result", Move.Die => "the program dies", Move.TimeUp => "the limit passes",
+            Move.Notify => "tell the person", Move.MarkTold => "save that they know",
+            Move.Yes => "the person says yes", Move.No => "the person says no", Move.Arrived => "the person says it arrived",
+        }
+    }
+}
+
+fn kinds() -> Vec<Rules> { [
+    Rules { twice: Twice.Harmful, first: Phase.Ready, fault: Fault.None },
+    Rules { twice: Twice.Harmful, first: Phase.Approve, fault: Fault.None },
+    Rules { twice: Twice.Harmless, first: Phase.Ready, fault: Fault.None },
+    Rules { twice: Twice.Harmless, first: Phase.Approve, fault: Fault.None },
+] }
+
+fn size(p: verify.Proof<Move>) -> str {
+    if p is .Proved { stats: verify.ProofStats.Graph { states, edges, .. } } { "$states states, $edges steps" } else { "not proved" }
+}
+
+test "nothing is owed and wrong at the same time" {
+    for r in kinds() {
+        let found = verify.spec<Rules, Spot, Move>(r).try_explore(.{ name: "owed", deadlock: false })
+        assert found.verdict is .Proved { .. }
+        dbg("${r.twice}: ${size(found.verdict)}")
+    }
+}
+
+test "the model finds each fault that a guard is there for" {
+    for f in [Fault.ActBeforeClaim, Fault.ForgetTheClaim, Fault.GuessNo, Fault.GuessYes, Fault.ForgetMaybe, Fault.ForgetToTell, Fault.TellAfterMark] {
+        let r = Rules { twice: Twice.Harmful, first: Phase.Ready, fault: f }
+        let sp = verify.spec<Rules, Spot, Move>(r)
+        let found = sp.try_explore(.{ name: "$f", deadlock: false })
+        assert found.verdict is .Violated { .. }
+        dbg(sp.format_proof("$f", found.verdict, .Some(12)))
+    }
+}
+
+/// The real code in one of the model's states. Its other half is a SQLite file.
+struct Real {
+    rules: Rules,
+    /// The item as the program holds it between two steps, and what came of its act.
+    held: Option<Item>,
+    outcome: Option<Outcome>,
+    seen: Spot,
+}
+
+fn rule_for(r: Rules) -> Rule { Rule { twice: r.twice, most_tries: MOST.to_i64(), limit_ms: 1_000, wait_ms: 1_000, remind_ms: 0 } }
+
+/// A hand that only notes that a person was told.
+layer Quiet: Hands needs { probe.Outside } {
+    fn act(_item: Item, _within_ms: i64) -> Outcome { probe.Outside.note("act"); Outcome.Unclear { note: "" } }
+    fn follow(_item: Item, _result: Option<str>) -> Vec<Item> { [] }
+    fn tell(_item: Item, _within_ms: i64) -> bool { true }
+    fn alarm(_line: str) {}
+}
+
+fn phase_of(s: State) -> (Phase, bool) {
+    match s {
+        State.Ready { .. } => (Phase.Ready, false),
+        State.Out { .. } => (Phase.Out, false),
+        State.Held { why: Why.Approve, tell_at } => (Phase.Approve, tell_at > END),
+        State.Held { why: Why.Unclear, tell_at } => (Phase.Unclear, tell_at > END),
+        State.Held { why: Why.Stuck, tell_at } => (Phase.Stuck, tell_at > END),
+        State.Done => (Phase.Done, false),
+        State.Dropped => (Phase.Dropped, false),
+    }
+}
+
+/// Later than every wait and limit that an earlier step can have set.
+const LATE: i64 = 4_000_000_000_000
+/// Later than every wait that a step at `LATE` can have set. A person who has heard is reminded never here.
+const END: i64 = 9_000_000_000_000
+
+fn play(mut sut: Real, a: Move) needs { Shelf, Hands, std.sys.Clock } fails { NotSaved, verify.Refused } {
+    let .Some(saved) = Shelf.read("a")? else { fail verify.Refused {} }
+    let rule = rule_for(sut.rules)
+    match a {
+        Move.Claim => {
+            if !(duty(saved.state, END) is Duty.Act) { fail verify.Refused {} }
+            sut.held = owed.internal.claim(saved, rule, 0)?
+            sut.seen.mind = Mind.Claimed
+        },
+        Move.ActWorks => { sut.outcome = .Some(Outcome.Worked { result: "" }); sut.seen.mind = Mind.Worked; sut.seen.happened += 1 },
+        Move.ActRefused => { sut.outcome = .Some(Outcome.NotYet { note: "no" }); sut.seen.mind = Mind.Refused },
+        Move.ActLostAfter => { sut.outcome = .Some(Outcome.Unclear { note: "?" }); sut.seen.mind = Mind.Lost; sut.seen.happened += 1 },
+        Move.ActLostBefore => { sut.outcome = .Some(Outcome.Unclear { note: "?" }); sut.seen.mind = Mind.Lost },
+        Move.Save => {
+            let (.Some(out), .Some(outcome)) = (sut.held.clone(), sut.outcome.clone()) else { fail verify.Refused {} }
+            let _ = owed.internal.close(out, rule, outcome, 0)?
+            sut.seen.mind = Mind.Empty
+        },
+        Move.Die => sut.seen.mind = Mind.Empty,
+        Move.TimeUp => {
+            if !(duty(saved.state, END) is Duty.Recover) { fail verify.Refused {} }
+            provide { probe.Ahead(LATE) } { owed.internal.work_one(saved, .Some(rule))? }
+        },
+        Move.Notify => {
+            if !(duty(saved.state, END) is Duty.Tell) { fail verify.Refused {} }
+            let .Some(telling) = owed.internal.claim_notice(saved, 0)? else { fail verify.Refused {} }
+            sut.held = .Some(telling)
+            sut.seen.mind = Mind.Told
+            sut.seen.heard = true
+        },
+        Move.MarkTold => {
+            let .Some(shown) = sut.held.clone() else { fail verify.Refused {} }
+            let _ = owed.internal.mark_told(shown, 0, 0)?
+            sut.seen.mind = Mind.Empty
+        },
+        Move.Yes => { if !(answer("a", saved.version, Answer.Yes)? is Reply.Taken) { fail verify.Refused {} }; sut.seen.allowed += 1 },
+        Move.No => if !(answer("a", saved.version, Answer.No)? is Reply.Taken) { fail verify.Refused {} },
+        Move.Arrived => { if !(answer("a", saved.version, Answer.Arrived)? is Reply.Taken) { fail verify.Refused {} }; sut.seen.vouched = true },
+    }
+    let .Some(now) = Shelf.read("a")? else { fail verify.Refused {} }
+    // A person has heard of one version, and a new one is news.
+    if now.version != saved.version { sut.seen.heard = false }
+    note_saved(mut sut, now)
+}
+
+fn note_saved(mut sut: Real, now: Item) {
+    let (phase, told) = phase_of(now.state)
+    sut.seen.phase = phase
+    sut.seen.told = told
+    sut.seen.tries = now.tries.to_u8()
+    sut.seen.maybe = now.maybe
+    sut.seen.owes = match duty(now.state, END) {
+        Duty.Nothing => Owes.Nobody,
+        Duty.Later { .. } => Owes.Person,
+        _ => Owes.Program,
+    }
+}
+
+/// Opens the file, plays one move with the real code and closes it. `false` when the code refuses the move.
+fn played(file: str, mut real: Real, a: Move) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, NotSaved } {
+    provide { sql.sqlite.Open(file, .{}), probe.Outside.Memory } { provide { owed.sql.SqliteTable, Quiet } {
+        try { play(mut real, a)?; true } catch { verify.Refused { .. } => false, NotSaved { why } => fail NotSaved { why } }
+    } }
+}
+
+struct Walk { states: u64, steps: u64, refusals: u64, faults: Vec<str> }
+
+/// `verify` can't hand a file to the code that it tests, because its `Sut` declares no services. So this walks the
+/// same graph itself: from each state that the model can reach, it plays each move on a copy of that state's file.
+fn walk(dir: str, r: Rules) -> Walk needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, NotSaved, std.sys.IoError } {
+    let w = Walk { states: 0, steps: 0, refusals: 0, faults: [] }
+    provide { sql.sqlite.Open("$dir/0.db", .{}) } {
+        owed.sql.prepare_sqlite()?
+        let item = if r.first == Phase.Approve { needs_yes("a", "k", "") } else { ready("a", "k", "", 0) }
+        provide { owed.sql.SqliteTable } { let _ = Shelf.add(item)? }
+    }
+    let known: Set<Spot> = Set.new()
+    let _ = known.insert(start(r))
+    let reals: Vec<Real> = [Real { rules: r, held: .None, outcome: .None, seen: start(r) }]
+    while w.states < reals.len() {
+        let here = "$dir/${w.states}.db"
+        let from = reals[w.states].clone()
+        w.states += 1
+        for a in moves() {
+            let want = next(r, from.seen, a)
+            let answers = a == Move.Yes || a == Move.No || a == Move.Arrived
+            // What a person may answer depends on what the item waits for, and the code has to check that by itself.
+            let forbidden = answers && !(if a == Move.Arrived { from.seen.phase == Phase.Unclear } else { waits(from.seen.phase) })
+            if want is .None && !forbidden { continue }
+            let copy = "$dir/${reals.len()}.db"
+            let _ = std.sys.Fs.copy_file(here, copy)?
+            let real = from.clone()
+            let took = played(copy, mut real, a)?
+            let name = verify.Named.action_name(r, a)
+            let .Some(to_be) = want else {
+                w.refusals += 1
+                if took { w.faults.push("it accepts '$name' in ${from.seen}") }
+                continue
+            }
+            w.steps += 1
+            if !took { w.faults.push("it refuses '$name' in ${from.seen}") } else if real.seen != to_be { w.faults.push("'$name' in ${from.seen} gives ${real.seen}, and the model says $to_be") } else if known.insert(to_be) { reals.push(real) }
+        }
+        std.sys.Fs.remove(here)?
+    }
+    w
+}
+
+@timeout(ms: 600000)
+test "the real code on a SQLite file agrees with the model at every step" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("owed")?
+        let agreed: u64 = 0
+        for r in kinds() {
+            let result: Option<Walk> = provide { std.sys.Clock.Fixed } { let w: Option<Walk> = try walk(dir.path(), r); w }
+            let .Some(w) = result else { continue }
+            dbg("${r.twice}, first ${r.first}: ${w.states} states, ${w.steps} steps and ${w.refusals} refusals of the real code, ${w.faults.len()} differ")
+            for i: u64 in 0..std.num.min(w.faults.len(), 3) { dbg(w.faults[i].clone()) }
+            let model = verify.spec<Rules, Spot, Move>(r).try_explore(.{ name: "owed", deadlock: false })
+            // The same number of states and steps as the checker's own walk, so nothing was skipped.
+            if w.faults.len() == 0 && size(model.verdict) == "${w.states} states, ${w.steps} steps" { agreed += 1 }
+        }
+        std.r#test.TempDir.close(move dir)?
+        assert agreed == 4
+    }
+}

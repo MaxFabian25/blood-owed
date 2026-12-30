@@ -1,0 +1,48 @@
+/// The ready-made table in Postgres. It needs `sql.Db` alone, so this package doesn't depend on `sql.pg`.
+namespace owed.sql
+
+/// For a program that keeps its migrations itself. `prepare_postgres` creates the same table.
+pub const POSTGRES_TABLE: str = """
+CREATE TABLE IF NOT EXISTS owed (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    state TEXT NOT NULL,
+    at BIGINT NOT NULL,
+    tries BIGINT NOT NULL,
+    maybe BIGINT NOT NULL,
+    version BIGINT NOT NULL,
+    note TEXT NOT NULL
+)
+"""
+
+/// Makes sure that nothing can take back what `tx` saves. It has to be the first statement of `tx`.
+priv fn stand_firm(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    // Postgres refuses this in a savepoint, which `tx` is when the caller has a transaction open. It changes nothing
+    // else, because the word matters only to transactions that are serializable and read only.
+    let _ = tx.exec(sql"SET TRANSACTION NOT DEFERRABLE")?
+    // With `off`, Postgres reports a commit that a crash can still take back.
+    if tx.scalar<str>(sql"SHOW synchronous_commit")? == "off" { let _ = tx.exec(sql"SET LOCAL synchronous_commit = on")? }
+}
+
+/// Postgres can't store the character 0 in a text. In a note it is left out, so that an odd refusal can still be saved.
+/// A body or an id with it is refused, because the act needs them unchanged.
+priv fn storable(item: owed.Item) -> owed.Item {
+    let out = item.clone()
+    out.note = item.note.replace("\0", "")
+    out
+}
+
+pub layer PostgresTable: owed.Shelf needs { sql.Db } {
+    fn add(item: owed.Item) -> bool fails { owed.NotSaved } {
+        try { sql.tx_write { tx => stand_firm(tx)?; provide { sql.InTx(tx.id()) } { put(storable(item))? } }? } catch { e => fail not_saved(e) }
+    }
+    fn read(id: str) -> Option<owed.Item> fails { owed.NotSaved } { read_one(id)? }
+    fn unfinished() -> Vec<owed.Found> fails { owed.NotSaved } { read_unfinished()? }
+    fn swap(seen: owed.Item, next: owed.Item, follow: [owed.Item]) -> owed.Swap fails { owed.NotSaved } {
+        try { sql.tx_write { tx => stand_firm(tx)?; exchange(tx, seen, storable(next), follow)? }? } catch { e => fail not_saved(e) }
+    }
+}
+
+/// Creates the ready-made table in Postgres.
+pub fn prepare_postgres() needs { sql.Db } fails { sql.Error } { sql.exec_script(POSTGRES_TABLE)? }

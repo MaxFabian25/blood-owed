@@ -1,0 +1,110 @@
+/// A WhatsApp bridge in small. It keeps its own table and its own three names, and a send has an outcome that can
+/// stay unknown.
+namespace whatsapp
+
+/// The table that the bridge had before it used `owed`, and the three columns that it lacks.
+pub const TODAY: str = """
+CREATE TABLE IF NOT EXISTS outbox (
+    approval_id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    message_id TEXT,
+    detail TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+)
+"""
+priv const ADDED: str = """
+ALTER TABLE outbox ADD COLUMN body TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbox ADD COLUMN at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+"""
+
+pub fn prepare() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    owed.sql.hold_fast()?
+    let _ = sql.migrate([
+        sql.Migration { version: 1, name: "outbox", up: TODAY },
+        sql.Migration { version: 2, name: "owed", up: ADDED },
+    ])?
+}
+
+/// One try, and never a second one by itself.
+pub const SEND: owed.Rule = owed.Rule { twice: owed.Twice.Harmful, most_tries: 1, limit_ms: 60_000 }
+
+pub fn rule_of(kind: str) -> Option<owed.Rule> { if kind == "send" { .Some(SEND) } else { .None } }
+
+@derive(sql.Row)
+pub struct Line {
+    pub approval_id: str,
+    pub state: str,
+    pub detail: Option<str>,
+    pub body: str,
+    pub at: i64,
+    pub version: i64,
+}
+
+/// `Ready` has no name here, so "send it again" can't be saved. A new send needs a new tap.
+pub fn columns_of(state: owed.State) -> (str, i64) fails { owed.NotSaved } {
+    match state {
+        owed.State.Out { until } => ("sending", until),
+        owed.State.Done => ("sent", 0),
+        owed.State.Held { why: owed.Why.Unclear, tell_at } => ("unknown", tell_at),
+        owed.State.Held { why: owed.Why.Stuck, tell_at } => ("refused", tell_at),
+        owed.State.Dropped => ("closed", 0),
+        owed.State.Held { why: owed.Why.Approve, .. } => fail owed.NotSaved { why: "the bridge gets its yes before the item exists" },
+        owed.State.Ready { .. } => fail owed.NotSaved { why: "the bridge never sends by itself" },
+    }
+}
+
+pub fn item_of(l: Line) -> owed.Found {
+    let state: Option<owed.State> = match l.state {
+        "sending" => .Some(owed.State.Out { until: l.at }),
+        "sent" => .Some(owed.State.Done),
+        "unknown" => .Some(owed.State.Held { why: owed.Why.Unclear, tell_at: l.at }),
+        "refused" => .Some(owed.State.Held { why: owed.Why.Stuck, tell_at: l.at }),
+        "closed" => .Some(owed.State.Dropped),
+        _ => .None,
+    }
+    match state {
+        .Some(s) => owed.Found.Item { item: owed.Item {
+            id: l.approval_id.clone(), kind: "send", body: l.body.clone(), state: s, tries: 1, maybe: false, version: l.version, note: l.detail.clone() ?? "",
+        } },
+        .None => owed.Found.Unreadable { id: l.approval_id.clone(), why: "unknown state ${l.state}" },
+    }
+}
+
+priv fn not_saved(e: sql.Error) -> owed.NotSaved { owed.NotSaved { why: "$e" } }
+
+pub layer Outbox(chat_id: str): owed.Shelf needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } {
+    fn add(item: owed.Item) -> bool fails { owed.NotSaved } {
+        let (state, at) = columns_of(item.state)?
+        let now = owed.now_ms()
+        try { owed.sql.hold_fast()?; sql"INSERT INTO outbox(approval_id, chat_id, state, message_id, created_at, updated_at, body, at, version) VALUES(${item.id}, $chat_id, $state, ${item.id}, $now, $now, ${item.body}, $at, ${item.version}) ON CONFLICT(approval_id) DO NOTHING".exec()? == 1 } catch { e => fail not_saved(e) }
+    }
+    fn read(id: str) -> Option<owed.Item> fails { owed.NotSaved } {
+        let line = try { sql"SELECT approval_id, state, detail, body, at, version FROM outbox WHERE approval_id = $id".query_opt<Line>()? } catch { e => fail not_saved(e) }
+        let .Some(l) = line else { return .None }
+        match item_of(l) {
+            owed.Found.Item { item } => .Some(item.clone()),
+            owed.Found.Unreadable { why, .. } => fail owed.NotSaved { why: why.clone() },
+        }
+    }
+    fn unfinished() -> Vec<owed.Found> fails { owed.NotSaved } {
+        let lines = try { sql"SELECT approval_id, state, detail, body, at, version FROM outbox WHERE state NOT IN ('sent', 'closed') ORDER BY created_at".query_as<Line>()? } catch { e => fail not_saved(e) }
+        let out: Vec<owed.Found> = []
+        for l in lines { out.push(item_of(l)) }
+        out
+    }
+    fn swap(seen: owed.Item, next: owed.Item, follow: [owed.Item]) -> owed.Swap fails { owed.NotSaved } {
+        if follow.len() > 0 { fail owed.NotSaved { why: "the outbox holds sends only" } }
+        let (state, at) = columns_of(next.state)?
+        let (_, seen_at) = columns_of(seen.state)?
+        let now = owed.now_ms()
+        try { owed.sql.hold_fast()?; let hit = sql"UPDATE outbox SET state = $state, detail = ${next.note}, updated_at = $now, at = $at, version = ${next.version} WHERE approval_id = ${next.id} AND version = ${seen.version} AND at = $seen_at".exec()? == 1; if hit { owed.Swap.Saved { taken: [] } } else { owed.Swap.Stale } } catch { e => fail not_saved(e) }
+    }
+}
+
+/// Sends once after a tap. `false` when this tap was used before.
+pub fn send(approval_id: str, text: str) -> bool needs { owed.Shelf, owed.Hands, std.sys.Clock } fails { owed.NotSaved } {
+    owed.act_now(approval_id, "send", text, SEND)?
+}

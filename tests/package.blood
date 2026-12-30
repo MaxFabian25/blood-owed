@@ -1,0 +1,16 @@
+/// `tests`: the tests of both packages and of the example programs. They have a package of their own, because they open
+/// files and the core must not.
+Package {
+    name: "tests"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "owed", caps: [.Clock, .Scheduler] }
+        Dep { name: "owed.sql", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
+        Dep { name: "examples", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

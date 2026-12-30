@@ -1,0 +1,31 @@
+/// How a state fits into two columns, for the ready-made table and for a program's own.
+namespace owed
+
+/// The two columns of a state. A program that keeps its own table can use the same names.
+pub fn State.columns(s: State) -> (str, i64) {
+    match s {
+        State.Ready { at } => ("ready", at),
+        State.Out { until } => ("out", until),
+        State.Held { why, tell_at } => (why.name(), tell_at),
+        State.Done => ("done", 0),
+        State.Dropped => ("dropped", 0),
+    }
+}
+
+pub fn Why.name(w: Why) -> str {
+    match w { Why.Approve => "approve", Why.Unclear => "unclear", Why.Stuck => "stuck" }
+}
+
+/// `None` for a name that this version doesn't know.
+pub fn State.of_columns(name: str, at: i64) -> Option<State> {
+    match name {
+        "ready" => .Some(State.Ready { at }),
+        "out" => .Some(State.Out { until: at }),
+        "approve" => .Some(State.Held { why: Why.Approve, tell_at: at }),
+        "unclear" => .Some(State.Held { why: Why.Unclear, tell_at: at }),
+        "stuck" => .Some(State.Held { why: Why.Stuck, tell_at: at }),
+        "done" => .Some(State.Done),
+        "dropped" => .Some(State.Dropped),
+        _ => .None,
+    }
+}

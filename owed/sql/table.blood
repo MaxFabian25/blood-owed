@@ -1,0 +1,106 @@
+/// The ready-made table, for a program that uses `pkg/sql` and may add a table. SQLite and Postgres share the rows and
+/// the statements, and differ in how a change is made to survive a power cut.
+namespace owed.sql
+
+/// For a program that keeps its migrations itself. `prepare_sqlite` creates the same table.
+/// STRICT refuses a value of the wrong type, so one damaged row can't make the whole list unreadable.
+pub const SQLITE_TABLE: str = """
+CREATE TABLE IF NOT EXISTS owed (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    state TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    tries INTEGER NOT NULL,
+    maybe INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    note TEXT NOT NULL
+) STRICT
+"""
+
+@derive(sql.Row)
+priv struct Line {
+    pub id: str,
+    pub kind: str,
+    pub body: str,
+    pub state: str,
+    pub at: i64,
+    pub tries: i64,
+    pub maybe: i64,
+    pub version: i64,
+    pub note: str,
+}
+
+priv fn found(line: Line) -> owed.Found {
+    match owed.State.of_columns(line.state, line.at) {
+        .Some(state) => owed.Found.Item { item: owed.Item {
+            id: line.id.clone(), kind: line.kind.clone(), body: line.body.clone(),
+            state, tries: line.tries, maybe: line.maybe != 0, version: line.version, note: line.note.clone(),
+        } },
+        .None => owed.Found.Unreadable { id: line.id.clone(), why: "unknown state ${line.state}" },
+    }
+}
+
+priv fn number(yes: bool) -> i64 { if yes { 1 } else { 0 } }
+
+priv fn not_saved(e: sql.Error) -> owed.NotSaved { owed.NotSaved { why: "$e" } }
+
+/// Adds an item inside a transaction of the program's own, such as the one that saves the message it comes from.
+/// `false` when the id is there already.
+pub fn put(item: owed.Item) -> bool needs { sql.Db } fails { sql.Error } {
+    let (state, at) = item.state.columns()
+    sql"INSERT INTO owed(id, kind, body, state, at, tries, maybe, version, note) VALUES(${item.id}, ${item.kind}, ${item.body}, $state, $at, ${item.tries}, ${number(item.maybe)}, ${item.version}, ${item.note}) ON CONFLICT(id) DO NOTHING".exec()? == 1
+}
+
+/// Saves the change inside the transaction `tx`.
+priv fn exchange(tx: sql.Tx, seen: owed.Item, next: owed.Item, follow: [owed.Item]) -> owed.Swap needs { sql.Db } fails { sql.Error } {
+    let (state, at) = next.state.columns()
+    let (_, seen_at) = seen.state.columns()
+    let hit = tx.exec(sql"UPDATE owed SET body = ${next.body}, state = $state, at = $at, tries = ${next.tries}, maybe = ${number(next.maybe)}, version = ${next.version}, note = ${next.note} WHERE id = ${next.id} AND version = ${seen.version} AND at = $seen_at")? == 1
+    if !hit { return owed.Swap.Stale }
+    let taken: Vec<str> = []
+    provide { sql.InTx(tx.id()) } {
+        for item in follow { if !put(item)? { taken.push(item.id.clone()) } }
+    }
+    owed.Swap.Saved { taken }
+}
+
+priv fn read_one(id: str) -> Option<owed.Item> needs { sql.Db } fails { owed.NotSaved } {
+    let line = try { sql"SELECT id, kind, body, state, at, tries, maybe, version, note FROM owed WHERE id = $id".query_opt<Line>()? } catch { e => fail not_saved(e) }
+    let .Some(l) = line else { return .None }
+    match found(l) {
+        owed.Found.Item { item } => .Some(item.clone()),
+        owed.Found.Unreadable { why, .. } => fail owed.NotSaved { why: why.clone() },
+    }
+}
+
+priv fn read_unfinished() -> Vec<owed.Found> needs { sql.Db } fails { owed.NotSaved } {
+    let lines = try { sql"SELECT id, kind, body, state, at, tries, maybe, version, note FROM owed WHERE state NOT IN ('done', 'dropped') ORDER BY at, id".query_as<Line>()? } catch { e => fail not_saved(e) }
+    let out: Vec<owed.Found> = []
+    for l in lines { out.push(found(l)) }
+    out
+}
+
+/// Call it before each save of a `Shelf` over SQLite. `sql.sqlite` leaves `synchronous` at NORMAL, also on the
+/// connection that it opens after a failed write, and with NORMAL a power cut can take back a saved claim after the
+/// message has left. It fails while the caller's own transaction is open, which could take the claim back too.
+pub fn hold_fast() needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    if sql.sqlite.Sqlite.pragma_i64("synchronous")? < 2 { sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")? }
+}
+
+pub layer SqliteTable: owed.Shelf needs { sql.Db, sql.sqlite.Sqlite } {
+    fn add(item: owed.Item) -> bool fails { owed.NotSaved } {
+        try { hold_fast()?; put(item)? } catch { e => fail not_saved(e) }
+    }
+    fn read(id: str) -> Option<owed.Item> fails { owed.NotSaved } { read_one(id)? }
+    fn unfinished() -> Vec<owed.Found> fails { owed.NotSaved } { read_unfinished()? }
+    fn swap(seen: owed.Item, next: owed.Item, follow: [owed.Item]) -> owed.Swap fails { owed.NotSaved } {
+        try { hold_fast()?; sql.tx_write { tx => exchange(tx, seen, next, follow)? }? } catch { e => fail not_saved(e) }
+    }
+}
+
+/// Creates the ready-made table in SQLite.
+pub fn prepare_sqlite() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    hold_fast()?
+    sql.exec_script(SQLITE_TABLE)?
+}

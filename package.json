@@ -1,0 +1,30 @@
+{
+  "name": "blood-owed",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.5.0",
+  "scripts": {
+    "prepare": "effect-tsgo patch --typescript --oxlint",
+    "blood": "bun scripts/blood.ts",
+    "build": "bun scripts/build.ts",
+    "test": "bun run blood test && bun run build && bun test",
+    "check": "bun run check:c && bun run blood check && bun run blood lint && effect-tsgo oxlint --type-aware --type-check",
+    "check:c": "cc -std=c11 -fsyntax-only -Wall -Wextra -Wconversion -Wshadow -Wundef -Wcast-qual -Wstrict-prototypes -Werror examples/native.c",
+    "format": "bun fmt",
+    "format:check": "bun fmt --check",
+    "verify": "bun run blood pkg fetch && bun run check && bun run format:check && bun run test"
+  },
+  "dependencies": {
+    "effect": "4.2.2"
+  },
+  "devDependencies": {
+    "@types/bun": "1.5.0",
+    "effect-config": "github:MaxFabian25/effect-config#518271c4971497167a3df656bbfc9e17ff87db3b"
+  },
+  "optionalDependencies": {
+    "@embedded-postgres/darwin-arm64": "18.7.0-beta.19",
+    "@embedded-postgres/linux-arm64": "18.7.0-beta.19",
+    "@embedded-postgres/linux-x64": "18.7.0-beta.19"
+  }
+}

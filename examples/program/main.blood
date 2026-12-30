@@ -1,0 +1,255 @@
+/// Kills and races the example programs as real processes, over each kind of table. `bun run build` puts it into
+/// `dist/`, and `tests/` runs it. A place is a file such as `/tmp/x.db`, or `postgres:PORT/SCHEMA`.
+namespace main
+
+struct Bad { why: str }
+
+/// A server of the tests on this computer. Each case has a schema of its own. The program's own settings let a commit
+/// come back before it is safe, so that a test can see whether `owed.sql` repairs that.
+fn server(place: str) -> sql.pg.PoolConfig fails { std.Malformed, std.Overflow, Bad } {
+    let parts = place.replace("postgres:", "").split("/")
+    if parts.len() != 2 { fail Bad { why: "a place in Postgres is postgres:PORT/SCHEMA" } }
+    let config = pg.Config { host: "127.0.0.1", port: std.num.parse_u64(parts[0])?.to_u16(), user: "postgres", database: "postgres", sslmode: .Disable, options: "-c search_path=${parts[1]} -c synchronous_commit=off" }
+    sql.pg.PoolConfig.from_pg(config)
+}
+
+/// One life of `program` with its table at `place`, `ms` later than now.
+fn live(program: str, place: str, world: str, ms: i64) needs { crypto.Crypto, std.sys.Host, owed.Fate, system_outbox.Sqlite, tls.Tls } fails { sql.Error, owed.NotSaved, std.Malformed, std.Overflow, Bad } {
+    provide { probe.Ahead(ms), probe.Outside.File(world) } {
+        if place.starts_with("postgres:") {
+            provide { sql.pg.Open(server(place)?) } { probe.daemon_on_postgres()? }
+        } else if program == "daemon" {
+            provide { sql.sqlite.Open(place, .{}) } { probe.daemon_on_sqlite()? }
+        } else if program.starts_with("system-") {
+            provide { system_outbox.Outbox(place, "chat") } { provide { owed.Mortal, probe.World } { probe.bridge_life(program.replace("system-", ""))? } }
+        } else {
+            provide { sql.sqlite.Open(place, .{}) } { probe.bridge_on_sqlite(program)? }
+        }
+    }
+}
+
+fn faults(program: str, place: str, world: str) -> Vec<str> needs { crypto.Crypto, std.sys.Host, system_outbox.Sqlite, tls.Tls } fails { sql.Error, owed.NotSaved, std.Malformed, std.Overflow, Bad } {
+    provide { probe.Outside.File(world) } {
+        if place.starts_with("postgres:") {
+            provide { sql.pg.Open(server(place)?) } { provide { owed.sql.PostgresTable } { probe.daemon_faults()? } }
+        } else if program == "daemon" {
+            provide { sql.sqlite.Open(place, .{}) } { provide { owed.sql.SqliteTable } { probe.daemon_faults()? } }
+        } else if program.starts_with("system-") {
+            provide { system_outbox.Outbox(place, "chat") } { probe.bridge_faults(program.replace("system-", ""))? }
+        } else {
+            provide { sql.sqlite.Open(place, .{}) } { provide { whatsapp.Outbox("chat") } { probe.bridge_faults(program)? } }
+        }
+    }
+}
+
+fn make_schema(place: str) needs { crypto.Crypto, std.sys.Host, tls.Tls } fails { sql.Error, std.Malformed, std.Overflow, Bad } {
+    provide { sql.pg.Open(server(place)?) } { sql.exec_script("CREATE SCHEMA ${place.split("/")[1]}")? }
+}
+
+/// Starts this program again, and gives its end and what it printed.
+fn again(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.command(std.sys.Process.self_path()?)
+    for a in args { std.sys.arg(mut child, a) }
+    std.sys.Process.run_status(child)?
+}
+
+/// Kills `program` with SIGKILL after step 0, 1, 2 and so on, starts it again and looks at the world. `root` is a folder
+/// for files, or a server and the beginning of the schemas' names.
+fn sweep(program: str, root: str, dir: str) needs { crypto.Crypto, std.sys.Host, system_outbox.Sqlite, tls.Tls } fails { sql.Error, owed.NotSaved, std.sys.IoError, std.Malformed, std.Overflow, Bad } {
+    let killed: u64 = 0
+    loop {
+        let world = "$dir/$program-$killed.txt"
+        let place = if root.starts_with("postgres:") { "${root}_$killed" } else { "$root/$program-$killed.db" }
+        if root.starts_with("postgres:") { make_schema(place)? }
+        let end = again(["live", program.clone(), place.clone(), world.clone(), "$killed"])?
+        for i in 1..=5 { provide { owed.Fate.Pretend(std.u64.MAX) } { live(program, place, world, i.to_i64() * 7_200_000)? } }
+        let found = faults(program, place, world)?
+        if found.len() > 0 { fail Bad { why: "$program, killed after step $killed: ${std.text.join(found, "; ")}" } }
+        match end.status {
+            std.sys.Exit.Signal { number: 9 } => killed += 1,
+            std.sys.Exit.Code { code: 0 } => break,
+            _ => fail Bad { why: "$program ended by itself after step $killed" },
+        }
+    }
+    // A table without `pkg/sql` can die between its calls only, so it has fewer steps.
+    if killed < (if program.starts_with("system-") { 5 } else { 10 }) { fail Bad { why: "$program was killed at $killed steps only" } }
+    std.sys.Stdio.write_out("$program: killed at each of $killed steps and started again, 0 faults\n")?
+}
+
+// --- Two processes on one table --------------------------------------------------------------------------
+
+const RACES: u64 = 200
+const NOTICES: u64 = 50
+
+fn racing(kind: str) -> Option<owed.Rule> { if kind == "send" || kind == "ready" { .Some(owed.Rule { twice: owed.Twice.Harmful }) } else { .None } }
+
+/// Says which process acted, and acts slowly enough for the two to meet.
+layer Racer(name: str): owed.Hands needs { probe.Outside, std.sys.Clock } {
+    fn act(item: owed.Item, _within_ms: i64) -> owed.Outcome {
+        probe.Outside.note("act ${item.id}")
+        probe.Outside.note("by $name")
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+        owed.Outcome.Worked { result: "" }
+    }
+    fn follow(_item: owed.Item, _result: Option<str>) -> Vec<owed.Item> { [] }
+    fn tell(item: owed.Item, _within_ms: i64) -> bool { probe.Outside.note("tell ${item.id}"); true }
+    fn alarm(line: str) { probe.Outside.note("alarm $line") }
+}
+
+/// Work that waits for a person in every table, and work that waits for the program where the table can hold it.
+fn fill(ready: bool) needs { owed.Shelf } fails { owed.NotSaved } {
+    for i in 0..NOTICES {
+        let item = owed.ready("n$i", "send", "", 0)
+        item.state = owed.State.Held { why: owed.Why.Unclear, tell_at: 0 }
+        let _ = owed.Shelf.add(item)?
+    }
+    if ready { for i in 0..RACES { let _ = owed.Shelf.add(owed.ready("r$i", "ready", "", 0))? } }
+}
+
+fn compete() needs { owed.Shelf, owed.Hands, std.sys.Clock } fails { owed.NotSaved } {
+    for i in 0..RACES { let _ = owed.act_now("t$i", "send", "", owed.Rule { twice: owed.Twice.Harmful })? }
+    for _ in 0..3 { let _ = owed.work(racing) }
+}
+
+/// `name` is empty for the process that fills the table.
+struct Lane { kind: str, place: str, world: str, name: str }
+
+fn on_table(lane: Lane) needs { crypto.Crypto, std.sys.Host, system_outbox.Sqlite, tls.Tls } fails { sql.Error, owed.NotSaved, std.Malformed, std.Overflow, Bad } {
+    let Lane { kind, place, world, name } = lane.clone()
+    provide { probe.Outside.File(world) } {
+        if kind == "postgres" {
+            provide { sql.pg.Open(server(place)?) } { provide { owed.sql.PostgresTable, Racer(name) } { if name == "" { owed.sql.prepare_postgres()?; fill(true)? } else { compete()? } } }
+        } else if kind == "system" {
+            provide { system_outbox.Outbox(place, "chat"), Racer(name) } { if name == "" { fill(false)? } else { compete()? } }
+        } else {
+            // As in `native.c`, the usual 5 seconds were too short beside a writer that never pauses.
+            provide { sql.sqlite.Open(place, busy_ms: 30_000) } { owed.sql.prepare_sqlite()?; provide { owed.sql.SqliteTable, Racer(name) } { if name == "" { fill(true)? } else { compete()? } } }
+        }
+    }
+}
+
+fn race(kind: str, place: str, dir: str) needs { crypto.Crypto, std.sys.Host, std.tasks.Tasks, system_outbox.Sqlite, tls.Tls } fails { sql.Error, owed.NotSaved, std.sys.IoError, std.Malformed, std.Overflow, Bad } {
+    let world = "$dir/race-$kind.txt"
+    if kind == "postgres" { make_schema(place)? }
+    on_table(Lane { kind: kind.clone(), place: place.clone(), world: world.clone(), name: "" })?
+    let ends = std.tasks.for_n_bounded(2, 2) { i =>
+        let end: Option<std.sys.Output> = try again(["racer", kind.clone(), place.clone(), world.clone(), "p$i"])
+        let .Some(out) = end else { return "it didn't start" }
+        if out.status is std.sys.Exit.Code { code: 0 } { "" } else { "${out.stderr}" }
+    }
+    for why in ends { if why != "" { fail Bad { why: "a racer broke off: $why" } } }
+    provide { probe.Outside.File(world) } {
+        let seen: Map<str, u64> = Map.new()
+        for l in probe.Outside.lines() { seen.insert(l.clone(), (seen.lookup(l) ?? 0) + 1) }
+        let wrong: Vec<str> = []
+        for l in seen.keys_view() { if l.starts_with("alarm") { wrong.push(l.clone()) } }
+        let expected: Vec<str> = []
+        for i in 0..NOTICES { expected.push("tell n$i") }
+        for i in 0..RACES { expected.push("act t$i"); if kind != "system" { expected.push("act r$i") } }
+        for e in expected { let n = seen.lookup(e) ?? 0; if n != 1 { wrong.push("$e: $n times") } }
+        if wrong.len() > 0 { fail Bad { why: std.text.join(wrong, "; ") } }
+        let (one, two) = (seen.lookup("by p0") ?? 0, seen.lookup("by p1") ?? 0)
+        if one == 0 || two == 0 { fail Bad { why: "one process did everything, so they never met" } }
+        std.sys.Stdio.write_out("$kind: two processes did ${expected.len()} things once each, $one and $two acts\n")?
+    }
+}
+
+// --- What only Postgres can get wrong -------------------------------------------------------------------------
+
+fn check_postgres(place: str, world: str) needs { crypto.Crypto, std.sys.Host, tls.Tls } fails { sql.Error, owed.NotSaved, std.sys.IoError, std.Malformed, std.Overflow, Bad } {
+    make_schema(place)?
+    let wrong: Vec<str> = []
+    provide { sql.pg.Open(server(place)?), probe.Outside.File(world) } { provide { owed.sql.PostgresTable, Racer("one") } {
+        owed.sql.prepare_postgres()?
+        owed.sql.prepare_postgres()?
+        let sample = owed.ready("a", "send", "hello, æøå 🎁", 0)
+        sample.maybe = true
+        let states = [owed.State.Ready { at: 3 }, owed.State.Out { until: 4 }, owed.State.Held { why: owed.Why.Approve, tell_at: 5 }, owed.State.Held { why: owed.Why.Unclear, tell_at: 6 }, owed.State.Held { why: owed.Why.Stuck, tell_at: std.i64.MAX - 1 }, owed.State.Done, owed.State.Dropped]
+        for f in owed.shelf_faults(sample, states, true)? { wrong.push(f.clone()) }
+        if inside_own_transaction(false)? { wrong.push("it claims inside the caller's transaction") }
+        if inside_own_transaction(true)? { wrong.push("it claims inside the caller's transaction, after the caller has written") }
+        if probe.count("act nested") > 0 { wrong.push("a claim that can be taken back went out") }
+        let odd = owed.ready("odd", "send", "", 0)
+        let _ = owed.Shelf.add(odd)?
+        let refused = owed.settled(odd, owed.Rule { twice: owed.Twice.Harmful }, owed.Outcome.Never { note: "no\0chat" }, 0)
+        if !(owed.Shelf.swap(odd, refused, [])? is owed.Swap.Saved { .. }) || !(owed.Shelf.read("odd")? is .Some(o) && o.note == "nochat") { wrong.push("it can't save an odd note") }
+        let broken = try { owed.Shelf.add(owed.ready("nul", "send", "a\0b", 0))? } catch { owed.NotSaved { .. } => false }
+        if broken { wrong.push("it takes a body that it can't store unchanged") }
+        sql.tx_write { tx => provide { sql.InTx(tx.id()) } { let _ = owed.sql.put(owed.ready("own", "send", "", 0))? } }?
+        if !(owed.Shelf.read("own")? is .Some(_)) { wrong.push("an item of the caller's own transaction is lost") }
+    } }
+    if wrong.len() > 0 { fail Bad { why: std.text.join(wrong, "; ") } }
+    std.sys.Stdio.write_out("postgres: the table keeps its promises\n")?
+}
+
+/// The table over the computer's own SQLite.
+fn check_system(place: str) needs { std.sys.Host, system_outbox.Sqlite } fails { owed.NotSaved, std.sys.IoError, Bad } {
+    let sample = owed.Item { id: "a", kind: "send", body: "hello, æøå 🎁", state: owed.State.Done, tries: 1, maybe: false, version: 1, note: "" }
+    let states = [owed.State.Out { until: 4 }, owed.State.Held { why: owed.Why.Unclear, tell_at: 6 }, owed.State.Held { why: owed.Why.Stuck, tell_at: std.i64.MAX - 1 }, owed.State.Done, owed.State.Dropped]
+    let wrong = provide { system_outbox.Outbox(place, "chat") } { owed.shelf_faults(sample, states, false)? }
+    if wrong.len() > 0 { fail Bad { why: std.text.join(wrong, "; ") } }
+    // `shelf_faults` can't cut the power.
+    if !system_outbox.waits_for_the_disk(place)? { fail Bad { why: "a save comes back before the disk has it" } }
+    std.sys.Stdio.write_out("system: the table keeps its promises\n")?
+}
+
+/// Whether a claim goes through while the caller has a transaction open.
+fn inside_own_transaction(written: bool) -> bool needs { sql.Db, owed.Hands, std.sys.Clock } fails { sql.Error } {
+    try {
+        sql.tx_write { tx =>
+            if written { let _ = tx.exec(sql"INSERT INTO owed(id, kind, body, state, at, tries, maybe, version, note) VALUES('before', '', '', 'done', 0, 0, 0, 1, '')")? }
+            provide { sql.InTx(tx.id()) } { provide { owed.sql.PostgresTable } { owed.act_now("nested", "send", "", owed.Rule { twice: owed.Twice.Harmful })? } }
+        }?
+    } catch { sql.Error.Transaction => false, owed.NotSaved { .. } => false, _ => ? }
+}
+
+/// Saves a claim over a connection whose commits come back before they are safe.
+fn claim(place: str) needs { crypto.Crypto, std.sys.Host, tls.Tls } fails { sql.Error, owed.NotSaved, std.Malformed, std.Overflow, Bad } {
+    make_schema(place)?
+    provide { sql.pg.Open(server(place)?) } { provide { owed.sql.PostgresTable } {
+        owed.sql.prepare_postgres()?
+        let item = owed.ready("a", "send", "", 0)
+        let _ = owed.Shelf.add(item)?
+        let _ = owed.Shelf.swap(item, owed.claimed(item, owed.Rule { twice: owed.Twice.Harmful }, 0), [])?
+        // The crash alone would miss a commit that didn't wait and was written down a moment later. The server itself
+        // can write between a claim and the question, so three of five are enough.
+        let safe: u64 = 0
+        for i in 0..5 {
+            let _ = owed.Shelf.add(owed.ready("safe$i", "send", "", 0))?
+            if sql"SELECT pg_current_wal_flush_lsn() >= pg_current_wal_insert_lsn()".scalar<bool>()? { safe += 1 }
+        }
+        if safe < 3 { fail Bad { why: "only $safe of 5 claims were on the disk when they came back" } }
+    } }
+}
+
+fn holds(place: str) needs { crypto.Crypto, std.sys.Host, tls.Tls } fails { sql.Error, std.Malformed, std.Overflow, Bad } {
+    let saved = provide { sql.pg.Open(server(place)?) } { provide { owed.sql.PostgresTable } { try { owed.Shelf.read("a")? } catch { owed.NotSaved { .. } => .None } } }
+    if !(saved is .Some(item) && item.state is owed.State.Out { .. }) { fail Bad { why: "the crash of the server took the claim back" } }
+}
+
+fn work(args: Vec<str>) needs { crypto.Crypto, std.sys.Host, std.tasks.Tasks, system_outbox.Sqlite, tls.Tls } fails { sql.Error, owed.NotSaved, std.sys.IoError, std.Malformed, std.Overflow, Bad } {
+    let verb = if args.len() > 0 { args[0].clone() } else { "" }
+    match (verb, args.len()) {
+        ("live", 5) => provide { probe.Kill(std.num.parse_u64(args[4])?) } { live(args[1], args[2], args[3], 0)? },
+        ("sweep", 4) => sweep(args[1], args[2], args[3])?,
+        ("racer", 5) => on_table(Lane { kind: args[1].clone(), place: args[2].clone(), world: args[3].clone(), name: args[4].clone() })?,
+        ("race", 4) => race(args[1], args[2], args[3])?,
+        ("postgres", 3) => check_postgres(args[1], args[2])?,
+        ("system", 2) => check_system(args[1])?,
+        ("claim", 2) => claim(args[1])?,
+        ("holds", 2) => holds(args[1])?,
+        _ => fail Bad { why: "usage: sweep PROGRAM ROOT DIR | race KIND PLACE DIR | postgres PLACE WORLD | system PLACE | claim PLACE | holds PLACE" },
+    }
+}
+
+pub fn main() -> u8 {
+    // The Postgres of the tests runs on this computer, so it needs no TLS. `crypto.Unaudited` is only for its login.
+    provide { crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks, system_outbox.Sqlite, tls.Disabled } {
+        try { work(std.os.args())?; 0 } catch {
+            Bad { why } => { std.sys.Stdio.eprintln(why); 1 }
+            owed.NotSaved { why } => { std.sys.Stdio.eprintln("not saved: $why"); 1 }
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("the computer refused: $kind"); 1 }
+            _ => { std.sys.Stdio.eprintln("it broke off"); 1 }
+        }
+    }
+}

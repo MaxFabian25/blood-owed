@@ -1,0 +1,14 @@
+/// A project of its own that uses `owed`. Copy the folder to start one.
+Package {
+    name: "start"
+    src: "."
+    entry: "start.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "owed", source: .Git { url: "https://github.com/MaxFabian25/blood-owed.git", tag: "v0.1.0", path: "owed" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "owed.sql", source: .Git { url: "https://github.com/MaxFabian25/blood-owed.git", tag: "v0.1.0", path: "owed/sql" }, caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    grants: [Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
+}

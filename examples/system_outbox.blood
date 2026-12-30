@@ -1,0 +1,110 @@
+/// The bridge's outbox again, over the computer's own SQLite library in C. It shows a `Shelf` without `pkg/sql`.
+namespace system_outbox
+
+@derive(abi.C)
+pub shareable extern service Sqlite {
+    priv fn open(path: [u8]) -> Option<std.ffi.MutPtr<u8>> = "owed_db_open"
+    priv fn close(db: std.ffi.MutPtr<u8>) = "owed_db_close"
+    priv fn changes(db: std.ffi.MutPtr<u8>) -> i64 = "owed_db_changes"
+    priv fn prepare(db: std.ffi.MutPtr<u8>, sql: [u8]) -> Option<std.ffi.MutPtr<u8>> = "owed_db_prepare"
+    priv fn bind_text(st: std.ffi.MutPtr<u8>, at: i32, v: [u8]) -> i32 = "owed_db_bind_text"
+    priv fn bind_int(st: std.ffi.MutPtr<u8>, at: i32, v: i64) -> i32 = "owed_db_bind_int"
+    priv fn step(st: std.ffi.MutPtr<u8>) -> i32 = "owed_db_step"
+    priv fn int(st: std.ffi.MutPtr<u8>, at: i32) -> i64 = "owed_db_int"
+    priv fn text(st: std.ffi.MutPtr<u8>, at: i32, mut dst: [u8]) -> std.ffi.CSize = "owed_db_text"
+    priv fn finalize(st: std.ffi.MutPtr<u8>) = "owed_db_finalize"
+}
+
+priv const ROW: i32 = 100
+priv const DONE: i32 = 101
+
+priv enum Value { Text(str), Int(i64) }
+
+priv fn not_saved(what: str) -> owed.NotSaved { owed.NotSaved { why: "SQLite couldn't $what" } }
+
+/// Runs one statement and gives the rows that it returns, read by `row`.
+priv fn run<T>(db: std.ffi.MutPtr<u8>, sql: str, values: [Value], row: std.ffi.MutPtr<u8> -> T fails E) -> Vec<T> needs { Sqlite } fails { owed.NotSaved, E } {
+    let .Some(st) = Sqlite.prepare(db, std.bytes.of_str(sql)) else { fail not_saved("read the statement") }
+    defer Sqlite.finalize(st)
+    for i: u64 in 0..values.len() {
+        let at = (i + 1).to_i32()
+        let end = match values[i] { .Text(v) => Sqlite.bind_text(st, at, std.bytes.of_str(v)), .Int(v) => Sqlite.bind_int(st, at, v) }
+        if end != 0 { fail not_saved("take a value, error $end") }
+    }
+    let out: Vec<T> = []
+    loop {
+        let end = Sqlite.step(st)
+        if end == DONE { break }
+        if end != ROW { fail not_saved("run the statement, error $end") }
+        out.push(row(st)?)
+    }
+    out
+}
+
+priv fn change(db: std.ffi.MutPtr<u8>, sql: str, values: [Value]) -> bool needs { Sqlite } fails { owed.NotSaved } {
+    let _ = run<bool>(db, sql, values, { _row => true })?
+    Sqlite.changes(db) == 1
+}
+
+priv fn text_at(st: std.ffi.MutPtr<u8>, at: i32) -> str needs { Sqlite } fails { owed.NotSaved } {
+    let none: Vec<u8> = []
+    let len = Sqlite.text(st, at, mut none).to_u64()
+    if len == 0 { return "" }
+    let bytes: Vec<u8> = Vec.filled(len, 0)
+    let _ = Sqlite.text(st, at, mut bytes)
+    std.text.from_utf8(bytes) ?? fail not_saved("give back a text")
+}
+
+priv fn found(st: std.ffi.MutPtr<u8>) -> owed.Found needs { Sqlite } fails { owed.NotSaved } {
+    whatsapp.item_of(whatsapp.Line { approval_id: text_at(st, 0)?, state: text_at(st, 1)?, detail: .Some(text_at(st, 2)?), body: text_at(st, 3)?, at: Sqlite.int(st, 4), version: Sqlite.int(st, 5) })
+}
+
+priv const COLUMNS: str = "SELECT approval_id, state, detail, body, at, version FROM outbox"
+
+priv const TABLE: str = "CREATE TABLE IF NOT EXISTS outbox(approval_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL, updated_at INTEGER NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, version INTEGER NOT NULL) STRICT"
+
+priv fn connect(path: str) -> std.ffi.MutPtr<u8> needs { Sqlite } fails { owed.NotSaved } {
+    let .Some(db) = Sqlite.open(std.bytes.of_str(path)) else { fail not_saved("open the file") }
+    errdefer Sqlite.close(db)
+    let _ = run<bool>(db, TABLE, [], { _row => true })?
+    db
+}
+
+/// Whether each save on this connection waits until the disk has it, also on a Mac.
+pub fn waits_for_the_disk(path: str) -> bool needs { Sqlite } fails { owed.NotSaved } {
+    let db = connect(path)?
+    defer disconnect(db)
+    let synchronous = run<i64>(db, "PRAGMA synchronous", [], { st => Sqlite.int(st, 0) })?
+    let fullfsync = run<i64>(db, "PRAGMA fullfsync", [], { st => Sqlite.int(st, 0) })?
+    synchronous.contains(2) && fullfsync.contains(1)
+}
+
+priv fn disconnect(db: std.ffi.MutPtr<u8>) needs { Sqlite } { Sqlite.close(db) }
+
+pub layer Outbox(path: str, chat_id: str): owed.Shelf needs { Sqlite, std.sys.Clock } fails { owed.NotSaved } {
+    let db: std.ffi.MutPtr<u8> = connect(path)?
+    defer disconnect(db)
+
+    fn add(item: owed.Item) -> bool fails { owed.NotSaved } {
+        let (state, at) = whatsapp.columns_of(item.state)?
+        change(db, "INSERT INTO outbox(approval_id, chat_id, state, detail, updated_at, body, at, version) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(approval_id) DO NOTHING", [.Text(item.id.clone()), .Text(chat_id.clone()), .Text(state), .Text(item.note.clone()), .Int(owed.now_ms()), .Text(item.body.clone()), .Int(at), .Int(item.version)])?
+    }
+    fn read(id: str) -> Option<owed.Item> fails { owed.NotSaved } {
+        for f in run<owed.Found>(db, "$COLUMNS WHERE approval_id = ?", [.Text(id.clone())], { st => found(st)? })? {
+            match f {
+                owed.Found.Item { item } => return .Some(item.clone()),
+                owed.Found.Unreadable { why, .. } => fail owed.NotSaved { why: why.clone() },
+            }
+        }
+        .None
+    }
+    fn unfinished() -> Vec<owed.Found> fails { owed.NotSaved } {
+        run<owed.Found>(db, "$COLUMNS WHERE state NOT IN ('sent', 'closed') ORDER BY approval_id", [], { st => found(st)? })?
+    }
+    fn swap(seen: owed.Item, next: owed.Item, follow: [owed.Item]) -> owed.Swap fails { owed.NotSaved } {
+        if follow.len() > 0 { fail owed.NotSaved { why: "the outbox holds sends only" } }
+        let (state, at) = whatsapp.columns_of(next.state)?
+        let (_, seen_at) = whatsapp.columns_of(seen.state)?
+        if change(db, "UPDATE outbox SET state = ?, detail = ?, updated_at = ?, at = ?, version = ? WHERE approval_id = ? AND version = ? AND at = ?", [.Text(state), .Text(next.note.clone()), .Int(owed.now_ms()), .Int(at), .Int(next.version), .Text(next.id.clone()), .Int(seen.version), .Int(seen_at)])? { owed.Swap.Saved { taken: [] } } else { owed.Swap.Stale }
+    }
+}

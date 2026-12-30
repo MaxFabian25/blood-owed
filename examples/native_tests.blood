@@ -1,0 +1,8 @@
+namespace system_outbox
+
+test "the declarations fit native.h" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let said = c_check.misfit(["native.h"], C_for_Sqlite(), ["-Iexamples"])?
+        if said != "" { std.test.fail_msg(said) }
+    }
+}

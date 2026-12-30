@@ -1,0 +1,196 @@
+namespace probe
+
+const NEVER: u64 = std.u64.MAX
+
+/// Runs one life of the bridge on the file `db`, `ms` later, and dies after step `at`. Gives the steps it took.
+fn bridge(db: str, ms: i64, at: u64, text: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Outside } fails { sql.Error } {
+    provide { Ahead(ms) } { provide { sql.sqlite.Open(db, .{}), owed.Fate.Pretend(at) } {
+        bridge_on_sqlite(text) ?? ()
+        owed.Fate.steps()
+    } }
+}
+
+fn bridge_rest(db: str, text: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Outside } fails { sql.Error, owed.NotSaved } {
+    for i in 1..=3 { let _ = bridge(db, i.to_i64() * 7_200_000, NEVER, text)? }
+    provide { sql.sqlite.Open(db, .{}) } { provide { whatsapp.Outbox("chat") } { bridge_faults(text)? } }
+}
+
+fn daemon_run(db: str, ms: i64, at: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Outside } fails { sql.Error } {
+    provide { Ahead(ms) } { provide { sql.sqlite.Open(db, .{}), owed.Fate.Pretend(at) } {
+        daemon_on_sqlite() ?? ()
+        owed.Fate.steps()
+    } }
+}
+
+struct Deaths { pairs: u64, steps: u64, faults: Vec<str>, cases: Map<str, u64> }
+
+/// What came of one pair of deaths.
+struct Death { what: str, faults: Vec<str>, ended: str }
+
+/// Each pair has a file and a world of its own, so eight of them run beside each other.
+const AT_ONCE: u64 = 8
+
+/// Joins the results. A pair that broke off is a fault, so none is left out in silence.
+fn deaths_of(steps: u64, all: Vec<Option<Death>>) -> Deaths {
+    let d = Deaths { pairs: 0, steps, faults: [], cases: Map.new() }
+    for one in all {
+        d.pairs += 1
+        let .Some(death) = one else { d.faults.push("a pair broke off"); continue }
+        for f in death.faults { d.faults.push("${death.what}: $f") }
+        d.cases.insert(death.ended.clone(), (d.cases.lookup(death.ended) ?? 0) + 1)
+    }
+    d
+}
+
+fn Deaths.show(d: Deaths) {
+    dbg("${d.pairs} pairs of deaths over ${d.steps} steps")
+    for k in d.cases.keys_view() { dbg("$k: ${d.cases.lookup(k) ?? 0}") }
+    for i: u64 in 0..std.num.min(d.faults.len(), 5) { dbg(d.faults[i].clone()) }
+}
+
+/// Dies after each step of the first life and, for each, after each step of the second. Then the program lives on.
+fn bridge_deaths(dir: str, text: str) -> Deaths needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error } {
+    let steps = provide { Outside.Memory } { bridge("$dir/full-$text.db", 0, NEVER, text)? }
+    let n = steps + 1
+    deaths_of(steps, std.tasks.for_n_bounded(n * n, AT_ONCE) { i => let one: Option<Death> = try bridge_death(dir, text, i / n, i % n); one })
+}
+
+fn bridge_death(dir: str, text: str, first: u64, second: u64) -> Death needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, owed.NotSaved } {
+    provide { Outside.Memory } {
+        let db = "$dir/$text-$first-$second.db"
+        let _ = bridge(db, 0, first, text)?
+        let _ = bridge(db, 7_200_000, second, text)?
+        let faults = bridge_rest(db, text)?
+        Death { what: "$text, $first and $second", faults, ended: "sent ${count("act tap")}, unknown ${if count("tell unclear tap") > 0 { "yes" } else { "no" }}" }
+    }
+}
+
+fn daemon_deaths(dir: str) -> Deaths needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error } {
+    let steps = provide { Outside.Memory } { daemon_run("$dir/full.db", 0, NEVER)? }
+    let n = steps + 1
+    deaths_of(steps, std.tasks.for_n_bounded(n * n, AT_ONCE) { i => let one: Option<Death> = try daemon_death(dir, i / n, i % n); one })
+}
+
+fn daemon_death(dir: str, first: u64, second: u64) -> Death needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, owed.NotSaved } {
+    provide { Outside.Memory } {
+        let db = "$dir/$first-$second.db"
+        let _ = daemon_run(db, 0, first)?
+        let _ = daemon_run(db, 7_200_000, second)?
+        for i in 2..=6 { let _ = daemon_run(db, i.to_i64() * 7_200_000, NEVER)? }
+        let faults = provide { sql.sqlite.Open(db, .{}) } { provide { owed.sql.SqliteTable } { daemon_faults()? } }
+        Death { what: "$first and $second", faults, ended: "woken ${count("act wake:m1")}, draft sent ${count("act draft:wake:m1")}, brief ran ${count("act routine:brief:2026-12-28")}" }
+    }
+}
+
+@timeout(ms: 600000)
+test "the bridge dies at every step, and again at every step of its restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("owed")?
+        let hello: Option<Deaths> = try bridge_deaths(dir.path(), "hello")
+        let lost: Option<Deaths> = try bridge_deaths(dir.path(), "lost")
+        std.r#test.TempDir.close(move dir)?
+        let (.Some(h), .Some(l)) = (hello, lost) else { assert false; return }
+        h.show()
+        l.show()
+        assert h.faults.len() == 0 && l.faults.len() == 0
+        // A death between the claim and the send, one between the send and its result, and none in between.
+        assert h.cases.contains("sent 0, unknown yes") && h.cases.contains("sent 1, unknown yes") && h.cases.contains("sent 1, unknown no")
+        assert l.cases.contains("sent 1, unknown yes")
+    }
+}
+
+@timeout(ms: 600000)
+test "the daemon dies at every step, and again at every step of its restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("owed")?
+        let all: Option<Deaths> = try daemon_deaths(dir.path())
+        std.r#test.TempDir.close(move dir)?
+        let .Some(d) = all else { assert false; return }
+        d.show()
+        assert d.faults.len() == 0
+        // Waking may happen twice, and the two others may not.
+        assert d.cases.contains("woken 1, draft sent 1, brief ran 1") && d.cases.contains("woken 2, draft sent 1, brief ran 1")
+        assert d.cases.contains("woken 1, draft sent 0, brief ran 1")
+    }
+}
+
+/// The same on the ready-made table: one item that must not happen twice.
+fn table_run(ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Outside } fails { sql.Error, owed.NotSaved } {
+    provide { Ahead(ms) } { provide { sql.sqlite.Open("/t.db", .{}), owed.Fate.Pretend(NEVER) } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, World } {
+            let _ = owed.Shelf.add(owed.ready("a", "draft", "hello", 0))?
+            let _ = owed.work(daemon.rule_of)
+        }
+    } }
+}
+
+fn table_rests() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Outside } fails { sql.Error, owed.NotSaved } {
+    for i in 1..=3 { table_run(i.to_i64() * 7_200_000)? }
+    provide { sql.sqlite.Open("/t.db", .{}) } { provide { owed.sql.SqliteTable } {
+        let .Some(item) = owed.Shelf.read("a")? else { return false }
+        let sent = count("act a")
+        (sent == 1 && item.state is owed.State.Done) || (sent <= 1 && item.state is owed.State.Held { why: owed.Why.Unclear, .. } && count("tell unclear a") > 0)
+    } }
+}
+
+layer TablePowerCut: std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random, Outside } {
+    fn setup() fails { std.sys.IoError } { Outside.clear() }
+    fn run() fails { std.sys.IoError } { try { table_run(0)? } catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, "/t.db") } }
+    fn verify() -> bool fails { std.sys.IoError } { table_rests() ?? false }
+}
+
+layer BridgePowerCut: std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random, Outside } {
+    fn setup() fails { std.sys.IoError } { Outside.clear() }
+    fn run() fails { std.sys.IoError } {
+        let _ = try { bridge("/b.db", 0, NEVER, "hello")? } catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, "/b.db") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        (bridge_rest("/b.db", "hello") ?? ["it can't be read"]).len() == 0
+    }
+}
+
+@timeout(ms: 600000)
+test "the power goes at every write of the bridge" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, Outside.Memory } { provide { std.sys.SimFs } { provide { BridgePowerCut } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        dbg("${sweep.edges()} writes, ${sweep.checks()} power cuts, first bad ${sweep.first_bad().0}")
+        assert sweep.passed()
+    } } }
+}
+
+@timeout(ms: 600000)
+test "the power goes at every write of the ready-made table" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, Outside.Memory } { provide { std.sys.SimFs } { provide { TablePowerCut } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        dbg("${sweep.edges()} writes, ${sweep.checks()} power cuts, first bad ${sweep.first_bad().0}")
+        assert sweep.passed()
+    } } }
+}
+
+@timeout(ms: 600000)
+test "a full disk stops the send and says so" {
+    let claims: u64 = 0
+    let results: u64 = 0
+    for room in 0..60 {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, Outside.Memory } { provide { std.sys.SimFs } {
+            // The table is there already, as in a program that has run for months.
+            provide { sql.sqlite.Open("/f.db", .{}) } { whatsapp.prepare()? }
+            let refused = provide { sql.sqlite.Open("/f.db", .{}), owed.Fate.Pretend(NEVER) } { provide { whatsapp.Outbox("chat"), World } {
+                let _ = owed.Shelf.unfinished()?
+                let used = used("/f.db")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + room * 512 + 1 })
+                try { let _ = whatsapp.send("tap", "hello")?; false } catch { owed.NotSaved { .. } => true }
+            } }
+            let sent = count("act tap")
+            let said = false
+            for l in Outside.lines() { if l.starts_with("alarm") { said = true } }
+            if refused { claims += 1; assert sent == 0 }
+            if said { results += 1; assert sent == 1 }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert bridge_rest("/f.db", "hello")?.len() == 0
+        } }
+    }
+    dbg("no room for the claim $claims times, for the result $results times")
+    assert claims > 0 && results > 0
+}

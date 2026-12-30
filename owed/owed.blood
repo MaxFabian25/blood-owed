@@ -1,0 +1,419 @@
+/// What a long-running program still owes, and the only order in which it may pay it:
+/// save the claim, act, save the result. Pure decisions first, then the loop that uses them.
+namespace owed
+
+/// Whether an act may happen twice when nobody knows if the first one got through.
+@derive(Copy, Eq, Show)
+pub enum Twice { Harmless, Harmful }
+
+/// How one kind of work is tried. It lives in code, so an update can change it.
+@derive(Copy, Eq, Show)
+pub struct Rule {
+    pub twice: Twice,
+    /// How long one act may take.
+    pub limit_ms: i64 = 120_000,
+    /// The wait after the first try. It doubles up to an hour.
+    pub wait_ms: i64 = 60_000,
+    /// With the waits above, 30 tries take about a day.
+    pub most_tries: i64 = 30,
+    /// How often a person hears again of an item that waits for them. 0 is once only.
+    pub remind_ms: i64 = 86_400_000,
+}
+
+/// Why an item waits for a person.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// It needs a yes before it happens.
+    Approve,
+    /// It may or may not have happened, and twice would be harmful.
+    Unclear,
+    /// The last try certainly didn't happen, and the program has given up.
+    Stuck,
+}
+
+/// In whose hands an item is. There is no state for "nobody noticed".
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// The program's, from `at` on.
+    Ready { at: i64 },
+    /// Outside. The claim is saved, so from here on it may have happened.
+    Out { until: i64 },
+    /// A person's. They hear of it, or are reminded, from `tell_at` on.
+    Held { why: Why, tell_at: i64 },
+    Done,
+    Dropped,
+}
+
+@derive(Eq, Show)
+pub struct Item {
+    /// Stays the same over all tries, so it can serve as the outside service's own key.
+    pub id: str,
+    pub kind: str,
+    /// What the act needs, such as the text of a message.
+    pub body: str,
+    pub state: State,
+    pub tries: i64,
+    /// An earlier try may have happened. Once true it stays true, so nobody is told that it certainly failed.
+    pub maybe: bool,
+    /// Goes up whenever the item changes hands or its body changes. An answer names the version that the person saw.
+    pub version: i64,
+    /// What a person has to know, such as the last refusal.
+    pub note: str,
+}
+
+/// What the outside world answered.
+@derive(Eq, Show)
+pub enum Outcome {
+    /// It happened. `result` is what `Hands.follow` needs to name the work that comes next.
+    Worked { result: str },
+    /// It certainly didn't happen, and a later try can help.
+    NotYet { note: str },
+    /// It certainly didn't happen, and no try will help.
+    Never { note: str },
+    /// It may have happened: a timeout, a broken connection, or half an answer.
+    Unclear { note: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Answer {
+    /// Do it, or do it again.
+    Yes,
+    No,
+    /// It did happen. A program can say this too, once it sees the message in the chat.
+    Arrived,
+}
+
+/// What the program has to do about an item now.
+@derive(Copy, Eq, Show)
+pub enum Duty { Nothing, Later { at: i64 }, Act, Recover, Tell }
+
+/// What came of an answer or an edit.
+@derive(Copy, Eq, Show)
+pub enum Reply {
+    Taken,
+    /// The item no longer waits for a person, for example because this answer came before.
+    Settled,
+    /// The person saw an older version. Show them the item as it is now.
+    Changed,
+    /// This answer doesn't fit what the item waits for.
+    Unfitting,
+    Missing,
+}
+
+/// The list couldn't be read or written, for example because the disk is full.
+@derive(Eq, Show)
+pub struct NotSaved { pub why: str }
+
+pub enum Found {
+    Item { item: Item },
+    /// A row that this version of the program can't read.
+    Unreadable { id: str, why: str },
+}
+
+@derive(Eq, Show)
+pub enum Swap {
+    /// Another change came first, and nothing was saved.
+    Stale,
+    /// `taken` holds the ids in `follow` that the list had already. Those items stay as they were.
+    Saved { taken: Vec<str> },
+}
+
+/// Where the list lives. Each program can put it over the table that it already has.
+pub service Shelf {
+    /// Adds an item. `false` when the id is there already.
+    fn add(item: Item) -> bool fails { NotSaved }
+    fn read(id: str) -> Option<Item> fails { NotSaved }
+    /// Every item that isn't `Done` or `Dropped`, unreadable ones included.
+    fn unfinished() -> Vec<Found> fails { NotSaved }
+    /// Saves `next` and adds `follow`, all or nothing, if the saved item still has the version and the time of `seen`.
+    /// The time counts because a notice moves it and keeps the version. When it returns `Saved`, the change survives a
+    /// power cut, and no transaction of the caller can take it back.
+    fn swap(seen: Item, next: Item, follow: [Item]) -> Swap fails { NotSaved }
+}
+
+/// What the program does outside itself.
+pub service Hands {
+    /// `within_ms` is less than the limit of its kind, so that no second try begins while this one still runs.
+    fn act(item: Item, within_ms: i64) -> Outcome
+    /// The work that comes next once `item` has happened. `result` is `None` when only a person says that it did.
+    fn follow(item: Item, result: Option<str>) -> Vec<Item>
+    /// Tells the person about a `Held` item. `true` when the notice went out.
+    fn tell(item: Item, within_ms: i64) -> bool
+    /// Writes a line that needs no database, such as one in the journal.
+    fn alarm(line: str)
+}
+
+// --- Decisions -----------------------------------------------------------------------------------
+
+pub fn ready(id: str, kind: str, body: str, at: i64) -> Item {
+    Item { id: id.clone(), kind: kind.clone(), body: body.clone(), state: State.Ready { at }, tries: 0, maybe: false, version: 1, note: "" }
+}
+
+pub fn needs_yes(id: str, kind: str, body: str) -> Item {
+    Item { id: id.clone(), kind: kind.clone(), body: body.clone(), state: State.Held { why: Why.Approve, tell_at: 0 }, tries: 0, maybe: false, version: 1, note: "" }
+}
+
+/// What is owed follows from the state alone. No second list can disagree with it.
+pub fn duty(state: State, now: i64) -> Duty {
+    match state {
+        State.Ready { at } => if at <= now { Duty.Act } else { Duty.Later { at } },
+        State.Out { until } => if until <= now { Duty.Recover } else { Duty.Later { at: until } },
+        State.Held { tell_at, .. } => if tell_at <= now { Duty.Tell } else { Duty.Later { at: tell_at } },
+        State.Done => Duty.Nothing,
+        State.Dropped => Duty.Nothing,
+    }
+}
+
+priv fn moved(item: Item, state: State, tries: i64, note: str) -> Item {
+    Item {
+        id: item.id.clone(), kind: item.kind.clone(), body: item.body.clone(),
+        state, tries, maybe: item.maybe, version: item.version + 1, note: note.clone(),
+    }
+}
+
+priv fn held(item: Item, why: Why, note: str) -> Item { moved(item, State.Held { why, tell_at: 0 }, item.tries, note) }
+
+/// No further try. The person hears that it failed only when no try can have happened.
+priv fn given_up(item: Item, note: str) -> Item { held(item, if item.maybe { Why.Unclear } else { Why.Stuck }, note) }
+
+/// The claim. The try is counted before it starts, so an item that kills the program can't do so forever.
+pub fn claimed(item: Item, rule: Rule, now: i64) -> Item {
+    moved(item, State.Out { until: now + rule.limit_ms }, item.tries + 1, item.note)
+}
+
+priv fn wait_after(rule: Rule, tries: i64) -> i64 {
+    let wait = rule.wait_ms
+    for _ in 1..tries {
+        if wait >= 3_600_000 { break }
+        wait = wait * 2
+    }
+    if wait > 3_600_000 { 3_600_000 } else { wait }
+}
+
+priv fn again(item: Item, rule: Rule, now: i64, note: str) -> Item {
+    if item.tries >= rule.most_tries { return given_up(item, note) }
+    moved(item, State.Ready { at: now + wait_after(rule, item.tries) }, item.tries, note)
+}
+
+/// Unknown is unknown: a harmless item is tried again, and a harmful one goes to a person.
+priv fn perhaps(item: Item, rule: Rule, now: i64, note: str) -> Item {
+    let it = item.clone()
+    it.maybe = true
+    match rule.twice { Twice.Harmless => again(it, rule, now, note), Twice.Harmful => given_up(it, note) }
+}
+
+/// The state after an act. `Unclear` is never read as "it didn't happen".
+pub fn settled(item: Item, rule: Rule, outcome: Outcome, now: i64) -> Item {
+    match outcome {
+        Outcome.Worked { .. } => moved(item, State.Done, item.tries, ""),
+        Outcome.NotYet { note } => again(item, rule, now, note),
+        Outcome.Never { note } => given_up(item, note),
+        Outcome.Unclear { note } => perhaps(item, rule, now, note),
+    }
+}
+
+/// The state after an act whose result never came back, because the program died or couldn't save it.
+pub fn recovered(item: Item, rule: Rule, now: i64) -> Item {
+    perhaps(item, rule, now, "it broke off after it began, so it may have happened")
+}
+
+/// `None` when the answer doesn't fit what the item waits for.
+pub fn answered(item: Item, answer: Answer, now: i64) -> Option<Item> {
+    let State.Held { why, .. } = item.state else { return .None }
+    match (why, answer) {
+        (_, Answer.Yes) => .Some(moved(item, State.Ready { at: now }, 0, "")),
+        (_, Answer.No) => .Some(moved(item, State.Dropped, item.tries, item.note)),
+        (Why.Unclear, Answer.Arrived) => .Some(moved(item, State.Done, item.tries, "")),
+        (Why.Approve, Answer.Arrived) => .None,
+        (Why.Stuck, Answer.Arrived) => .None,
+    }
+}
+
+// --- The loop ------------------------------------------------------------------------------------
+
+/// The next try of a notice that didn't go out, or that nobody knows about because the program died.
+priv const TELL_AGAIN_MS: i64 = 600_000
+priv const TELL_LIMIT_MS: i64 = 60_000
+/// An update that no longer knows a kind may be taken back within a day. After that a person hears of the item.
+priv const UNKNOWN_KIND_MS: i64 = 86_400_000
+/// After trouble with the list, the next look.
+priv const TROUBLE_MS: i64 = 60_000
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+// The functions under `owed.internal` are the single steps of `work`. They are public only so that the model in `tests`
+// can stop between two of them. A program that calls them itself loses the order that this package is there for.
+
+/// Saves the next state and what follows from it. `false` when another change came first.
+priv fn save(seen: Item, next: Item, follow: [Item]) -> bool needs { Shelf, Hands } fails { NotSaved } {
+    match Shelf.swap(seen, next, follow)? {
+        Swap.Stale => false,
+        Swap.Saved { taken } => {
+            for id in taken { Hands.alarm("${next.id}: what follows from it wasn't added, because the list has $id already") }
+            true
+        },
+    }
+}
+
+/// Saves the claim. `None` when another worker or an answer was faster. Nothing may leave the program before this
+/// returns an item.
+pub fn owed.internal.claim(item: Item, rule: Rule, now: i64) -> Option<Item> needs { Shelf, Hands } fails { NotSaved } {
+    let out = claimed(item, rule, now)
+    if save(item, out, [])? { .Some(out) } else { .None }
+}
+
+/// Saves what came of a claimed item. That it worked is true for good, so it also counts when it comes late, unless
+/// another try is on its way.
+pub fn owed.internal.close(out: Item, rule: Rule, outcome: Outcome, now: i64) -> bool needs { Shelf, Hands } fails { NotSaved } {
+    let Outcome.Worked { result } = outcome else { return save(out, settled(out, rule, outcome, now), [])? }
+    let follow = Hands.follow(out, .Some(result.clone()))
+    if save(out, settled(out, rule, outcome, now), follow)? { return true }
+    for _ in 0..3 {
+        let .Some(item) = Shelf.read(out.id)? else { return false }
+        if !(item.state is State.Ready { .. }) && !(item.state is State.Held { .. }) { return false }
+        if save(item, moved(item, State.Done, item.tries, ""), follow)? { return true }
+    }
+    false
+}
+
+priv fn act_and_close(out: Item, rule: Rule) needs { Shelf, Hands, std.sys.Clock } {
+    let outcome = Hands.act(out, rule.limit_ms * 3 / 4)
+    try {
+        if !owed.internal.close(out, rule, outcome, now_ms())? {
+            Hands.alarm("${out.id}: the result came too late to be saved: ${outcome}")
+        }
+    } catch { NotSaved { why } => Hands.alarm("${out.id}: the result couldn't be saved ($why): ${outcome}") }
+}
+
+/// The version stays the same, because a person answers to the one that they were shown.
+priv fn tell_later(item: Item, why: Why, at: i64) -> Item {
+    let next = item.clone()
+    next.state = State.Held { why, tell_at: at }
+    next
+}
+
+/// Saves the next try before the notice goes out, so a notice that kills the program can't do so at every start, and two
+/// workers don't both send it. `None` when another worker or an answer was faster.
+pub fn owed.internal.claim_notice(item: Item, now: i64) -> Option<Item> needs { Shelf, Hands } fails { NotSaved } {
+    let State.Held { why, .. } = item.state else { return .None }
+    let telling = tell_later(item, why, now + TELL_AGAIN_MS)
+    if save(item, telling, [])? { .Some(telling) } else { .None }
+}
+
+/// Notes that the person has heard.
+pub fn owed.internal.mark_told(item: Item, remind_ms: i64, now: i64) -> bool needs { Shelf, Hands } fails { NotSaved } {
+    let State.Held { why, .. } = item.state else { return false }
+    save(item, tell_later(item, why, if remind_ms > 0 { now + remind_ms } else { std.i64.MAX }), [])?
+}
+
+/// Does what is owed now, once, and gives the time at which something is owed next. Call it at the start, after adding
+/// an item or an answer, and at that time. `rule_of` says how a kind is tried.
+pub fn work(rule_of: str -> Option<Rule>) -> Option<i64> needs { Shelf, Hands, std.sys.Clock } {
+    try {
+        let trouble = false
+        // Notices come last, so that one which hangs or kills the program holds up nothing else.
+        let found = Shelf.unfinished()?
+        for notices in [false, true] {
+            for one in found {
+                match one {
+                    Found.Unreadable { id, why } => if notices { Hands.alarm("$id: this version can't read it: $why") },
+                    Found.Item { item } => if (item.state is State.Held { .. }) == notices {
+                        try { owed.internal.work_one(item, rule_of(item.kind))? } catch { NotSaved { why } => {
+                            trouble = true
+                            Hands.alarm("${item.id}: nothing was done, because the list couldn't be saved: $why")
+                        } }
+                    },
+                }
+            }
+        }
+        let at = next_due(Shelf.unfinished()?, rule_of)
+        if trouble && at is .Some(t) { .Some(std.num.max(t, now_ms() + TROUBLE_MS)) } else { at }
+    } catch { NotSaved { why } => {
+        Hands.alarm("the list couldn't be read: $why")
+        .Some(now_ms() + TROUBLE_MS)
+    } }
+}
+
+/// How much longer an item of a kind that this version doesn't know is left alone.
+priv fn patience(item: Item, rule: Option<Rule>) -> i64 {
+    if rule is .None && !(item.state is State.Held { .. }) { UNKNOWN_KIND_MS } else { 0 }
+}
+
+priv fn next_due(found: [Found], rule_of: str -> Option<Rule>) -> Option<i64> {
+    let first: Option<i64> = .None
+    for one in found {
+        let Found.Item { item } = one else { continue }
+        let at = match item.state {
+            State.Ready { at } => at,
+            State.Out { until } => until,
+            State.Held { tell_at, .. } => tell_at,
+            State.Done => continue,
+            State.Dropped => continue,
+        }
+        if at == std.i64.MAX { continue }
+        let due = at + patience(item, rule_of(item.kind))
+        first = .Some(std.num.min(first ?? due, due))
+    }
+    first
+}
+
+pub fn owed.internal.work_one(item: Item, rule: Option<Rule>) needs { Shelf, Hands, std.sys.Clock } fails { NotSaved } {
+    let now = now_ms()
+    let next = duty(item.state, now - patience(item, rule))
+    if next is Duty.Tell { return tell(item, rule, now)? }
+    let .Some(r) = rule else {
+        let note = "this version doesn't know the kind ${item.kind}"
+        match next {
+            Duty.Act => { let _ = save(item, given_up(item, note), [])? },
+            Duty.Recover => { let _ = save(item, held(item, Why.Unclear, "it broke off, and $note"), [])? },
+            _ => if !(duty(item.state, now) is Duty.Later { .. }) { Hands.alarm("${item.id}: $note") },
+        }
+        return
+    }
+    match next {
+        Duty.Act => if owed.internal.claim(item, r, now)? is .Some(out) { act_and_close(out, r) },
+        Duty.Recover => { let _ = save(item, recovered(item, r, now), [])? },
+        _ => {},
+    }
+}
+
+priv fn tell(item: Item, rule: Option<Rule>, now: i64) needs { Shelf, Hands, std.sys.Clock } fails { NotSaved } {
+    let .Some(telling) = owed.internal.claim_notice(item, now)? else { return }
+    let within_ms = if rule is .Some(r) { std.num.min(TELL_LIMIT_MS, r.limit_ms * 3 / 4) } else { TELL_LIMIT_MS }
+    if !Hands.tell(telling, within_ms) { Hands.alarm("${item.id}: the person couldn't be told: ${item.note}"); return }
+    let remind_ms = if rule is .Some(r) { r.remind_ms } else { 86_400_000 }
+    let _ = owed.internal.mark_told(telling, remind_ms, now_ms())?
+}
+
+/// For a call that must act at once or not at all, such as a send right after a tap: the item is born claimed.
+/// `false` when the id was there already, and then nothing happens.
+pub fn act_now(id: str, kind: str, body: str, rule: Rule) -> bool needs { Shelf, Hands, std.sys.Clock } fails { NotSaved } {
+    let out = claimed(ready(id, kind, body, 0), rule, now_ms())
+    if !Shelf.add(out)? { return false }
+    act_and_close(out, rule)
+    true
+}
+
+/// Takes a person's answer to the version that they saw. What follows from an item that arrived is saved with it.
+pub fn answer(id: str, seen: i64, given: Answer) -> Reply needs { Shelf, Hands, std.sys.Clock } fails { NotSaved } {
+    // A notice that goes out at the same moment moves the item's time, and the person's answer still counts.
+    for _ in 0..3 {
+        let .Some(item) = Shelf.read(id)? else { return Reply.Missing }
+        if !(item.state is State.Held { .. }) { return Reply.Settled }
+        if item.version != seen { return Reply.Changed }
+        let .Some(next) = answered(item, given, now_ms()) else { return Reply.Unfitting }
+        let follow: Vec<Item> = if given == Answer.Arrived { Hands.follow(item, .None) } else { [] }
+        if save(item, next, follow)? { return Reply.Taken }
+    }
+    Reply.Changed
+}
+
+/// Changes the body of an item that waits for a yes. The person is told again, and a yes to the old body no longer counts.
+pub fn edit(id: str, seen: i64, body: str) -> Reply needs { Shelf, Hands } fails { NotSaved } {
+    let .Some(item) = Shelf.read(id)? else { return Reply.Missing }
+    if !(item.state is State.Held { why: Why.Approve, .. }) { return Reply.Settled }
+    if item.version != seen { return Reply.Changed }
+    let next = held(item, Why.Approve, item.note)
+    next.body = body.clone()
+    if save(item, next, [])? { Reply.Taken } else { Reply.Changed }
+}

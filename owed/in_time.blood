@@ -1,0 +1,17 @@
+namespace owed
+
+/// Ends every act and every notice at the time that the package allows it, so that a service which never answers can't
+/// stop the loop. It wraps the program's own `Hands`. The call has to wait in something that a cancelled task leaves,
+/// such as a socket of `std.sys.Net`. A C call that blocks isn't, so give that one `within_ms` as its own limit.
+pub layer InTime: Hands needs { Hands, std.tasks.Tasks } {
+    fn act(item: Item, within_ms: i64) -> Outcome {
+        try { with_timeout(std.time.Duration { ns: within_ms * 1_000_000 }) { Hands.act(item, within_ms) } } catch {
+            std.tasks.Timeout => Outcome.Unclear { note: "no answer in time" }
+        }
+    }
+    fn tell(item: Item, within_ms: i64) -> bool {
+        try { with_timeout(std.time.Duration { ns: within_ms * 1_000_000 }) { Hands.tell(item, within_ms) } } catch { std.tasks.Timeout => false }
+    }
+    fn follow(item: Item, result: Option<str>) -> Vec<Item> { Hands.follow(item, result) }
+    fn alarm(line: str) { Hands.alarm(line) }
+}

@@ -1,0 +1,12 @@
+/// `owed.sql`: the ready-made table for `owed`, over `pkg/sql`.
+Package {
+    name: "owed.sql"
+    version: "0.1.0"
+    src: "."
+    caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "owed", caps: [.Clock, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

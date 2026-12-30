@@ -1,0 +1,8 @@
+/// `owed`: remembers the work that a long-running program still owes. It has the loop, the limits in time and the test
+/// helpers, and depends on no database.
+Package {
+    name: "owed"
+    version: "0.1.0"
+    src: "."
+    caps: [.Clock, .Scheduler]
+}

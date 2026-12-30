@@ -1,0 +1,207 @@
+namespace owed
+
+/// Does what the test says, and lets a rival worker run in the middle of an act.
+service Script {
+    fn next(item: Item) -> Outcome
+    fn follow(_item: Item, _result: Option<str>) -> Vec<Item> { [] }
+}
+
+layer Scripted: Hands needs { Script, probe.Outside } {
+    fn act(item: Item, _within_ms: i64) -> Outcome { probe.Outside.note("act ${item.id}"); Script.next(item) }
+    fn follow(item: Item, result: Option<str>) -> Vec<Item> { Script.follow(item, result) }
+    fn tell(item: Item, _within_ms: i64) -> bool { probe.Outside.note("tell ${item.id}"); true }
+    fn alarm(line: str) { probe.Outside.note("alarm $line") }
+}
+
+layer Always(outcome: Outcome): Script { fn next(_item: Item) -> Outcome { outcome.clone() } }
+
+/// While the act runs, its limit passes and a second program looks at the same list.
+layer WithRival(ms: i64): Script needs { Shelf, probe.Outside, std.sys.Clock } {
+    fn next(_item: Item) -> Outcome {
+        provide { probe.Ahead(ms) } { provide { Always(Outcome.Worked { result: "" }), Scripted } { let _ = work(rules) } }
+        Outcome.Worked { result: "done" }
+    }
+    fn follow(_item: Item, result: Option<str>) -> Vec<Item> { if result == .Some("done") { [ready("after", "harmless", "", std.i64.MAX)] } else { [] } }
+}
+
+fn rules(kind: str) -> Option<Rule> {
+    match kind {
+        "harmless" => .Some(Rule { twice: Twice.Harmless, most_tries: 3 }),
+        "harmful" => .Some(Rule { twice: Twice.Harmful, most_tries: 3 }),
+        _ => .None,
+    }
+}
+
+fn state_of(id: str) -> State needs { Shelf } fails { NotSaved } { (Shelf.read(id)? ?? ready("none", "", "", -1)).state }
+
+test "a refusal is tried again later each time, and then a person hears of it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable } {
+            let _ = Shelf.add(ready("a", "harmful", "", 0))?
+            for i in 0..6 {
+                provide { probe.Ahead(i.to_i64() * 3_600_000), Always(Outcome.NotYet { note: "busy" }), Scripted } {
+                    let _ = work(rules)
+                    let _ = work(rules) // At once again: too early, so nothing happens.
+                }
+                assert probe.count("act a") == std.num.min(i + 1, 3)
+            }
+            assert probe.count("act a") == 3
+            assert probe.count("tell a") == 1
+            assert state_of("a")? is State.Held { why: Why.Stuck, .. }
+        }
+    }
+    let rule = Rule { twice: Twice.Harmful, most_tries: 99 }
+    for (tries, wait) in [(1i64, 60_000i64), (2, 120_000), (3, 240_000), (90, 3_600_000)] {
+        let tried = ready("a", "k", "", 0)
+        tried.tries = tries
+        assert settled(tried, rule, Outcome.NotYet { note: "" }, 5).state == State.Ready { at: 5 + wait }
+    }
+}
+
+test "two programs on one list act once" {
+    for kind in ["harmful", "harmless"] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+            owed.sql.prepare_sqlite()?
+            provide { owed.sql.SqliteTable } {
+                let _ = Shelf.add(ready("a", kind, "", 0))?
+                // The first program has read "b" from the list before the second one does it.
+                let _ = Shelf.add(ready("b", kind, "", 0))?
+                provide { WithRival(0), Scripted } { let _ = work(rules) }
+                assert probe.count("act a") == 1
+                assert probe.count("act b") == 1
+                assert state_of("b")? == State.Done
+                assert state_of("a")? == State.Done
+                // What follows from a result is saved with it.
+                assert Shelf.read("after")? is .Some(_)
+            }
+        }
+    }
+}
+
+test "a result that comes after the limit still counts" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable } {
+            let _ = Shelf.add(ready("a", "harmful", "", 0))?
+            provide { WithRival(600_000), Scripted } { let _ = work(rules) }
+            assert probe.count("act a") == 1
+            assert state_of("a")? == State.Done
+            assert Shelf.read("after")? is .Some(_)
+        }
+    }
+}
+
+test "a yes counts only for the text that the user saw" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, Always(Outcome.Worked { result: "" }), Scripted } {
+            let _ = Shelf.add(needs_yes("a", "harmful", "see you at 5"))?
+            let _ = work(rules)
+            assert probe.count("tell a") == 1 && probe.count("act a") == 0
+            assert edit("a", 1, "see you at 6")? == Reply.Taken
+            assert answer("a", 1, Answer.Yes)? == Reply.Changed
+            assert answer("a", 2, Answer.Arrived)? == Reply.Unfitting
+            let _ = work(rules)
+            assert probe.count("tell a") == 2 && probe.count("act a") == 0
+            assert answer("a", 2, Answer.Yes)? == Reply.Taken
+            assert answer("a", 2, Answer.Yes)? == Reply.Settled
+            assert edit("a", 3, "see you at 7")? == Reply.Settled
+            let _ = work(rules)
+            assert probe.count("act a") == 1
+            assert state_of("a")? == State.Done
+        }
+    }
+}
+
+test "an update that no longer knows an item says so, and leaves it for a day" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, Always(Outcome.Worked { result: "" }), Scripted } {
+            let day: i64 = 86_400_000
+            let at = now_ms()
+            let _ = Shelf.add(ready("kind", "gone", "", at))?
+            let _ = Shelf.add(claimed(ready("begun", "gone", "", at), Rule { twice: Twice.Harmless }, at - 200_000))?
+            let _ = Shelf.add(ready("newer", "harmful", "", at))?
+            let _ = sql"UPDATE owed SET state = 'paused' WHERE id = 'newer'".exec()?
+            assert work(rules) == .Some(at + day - 80_000)
+            assert state_of("kind")? is State.Ready { .. }
+            assert probe.count("alarm kind: this version doesn't know the kind gone") == 1
+            assert probe.count("alarm newer: this version can't read it: unknown state paused") == 1
+            provide { probe.Ahead(day) } { let _ = work(rules); let _ = work(rules) }
+            assert state_of("kind")? is State.Held { why: Why.Stuck, .. }
+            assert state_of("begun")? is State.Held { why: Why.Unclear, .. }
+            assert probe.count("tell kind") == 1 && probe.count("tell begun") == 1
+            assert probe.count("act kind") + probe.count("act begun") + probe.count("act newer") == 0
+        }
+    }
+}
+
+test "both tables keep the promises of a shelf" {
+    let all = [State.Ready { at: 3 }, State.Out { until: 4 }, State.Held { why: Why.Approve, tell_at: 5 }, State.Held { why: Why.Unclear, tell_at: 6 }, State.Held { why: Why.Stuck, tell_at: 7 }, State.Done, State.Dropped]
+    let sample = ready("a", "send", "hello", 0)
+    sample.maybe = true
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable } { assert shelf_faults(sample, all, true)? == [] }
+    }
+    sample.maybe = false
+    sample.tries = 1
+    let of_bridge = [State.Out { until: 4 }, State.Held { why: Why.Unclear, tell_at: 6 }, State.Held { why: Why.Stuck, tell_at: 7 }, State.Done, State.Dropped]
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        whatsapp.prepare()?
+        provide { whatsapp.Outbox("chat") } { assert shelf_faults(sample, of_bridge, false)? == [] }
+    }
+}
+
+test "the bridge can't save a second send" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        whatsapp.prepare()?
+        provide { whatsapp.Outbox("chat"), Always(Outcome.Unclear { note: "broken" }), Scripted } {
+            assert whatsapp.send("tap", "hello")?
+            assert !whatsapp.send("tap", "hello")?
+            let _ = work(whatsapp.rule_of)
+            let again = try { answer("tap", 3, Answer.Yes)? is Reply.Taken } catch { NotSaved { .. } => false }
+            assert !again
+            let _ = work(whatsapp.rule_of)
+            assert probe.count("act tap") == 1
+            assert answer("tap", 3, Answer.Arrived)? == Reply.Taken
+            assert state_of("tap")? == State.Done
+        }
+    }
+}
+
+test "the rows of today's bridge are read, and an old send that broke off becomes unknown" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        let _ = sql.migrate([sql.Migration { version: 1, name: "outbox", up: whatsapp.TODAY }])?
+        sql.exec_script("INSERT INTO outbox VALUES('old', 'chat', 'sending', 'm', NULL, 1, 1), ('good', 'chat', 'sent', 'm', NULL, 1, 1)")?
+        whatsapp.prepare()?
+        provide { whatsapp.Outbox("chat"), Always(Outcome.Worked { result: "" }), Scripted } {
+            let _ = work(whatsapp.rule_of)
+            let _ = work(whatsapp.rule_of)
+            assert state_of("old")? is State.Held { why: Why.Unclear, .. }
+            assert probe.count("tell old") == 1
+            assert state_of("good")? == State.Done
+            assert probe.count("act old") == 0
+        }
+    }
+}
+
+/// A service that takes the message and never answers.
+layer Hangs: Script needs { std.tasks.Tasks } {
+    fn next(_item: Item) -> Outcome { let _ = try std.tasks.sleep(std.time.Duration { ns: 60_000_000_000 }); Outcome.Worked { result: "" } }
+}
+
+fn short(kind: str) -> Option<Rule> { if kind == "harmful" { .Some(Rule { twice: Twice.Harmful, limit_ms: 400 }) } else { .None } }
+
+test "a service that never answers doesn't stop the loop" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, Hangs, Scripted, InTime } {
+            let _ = Shelf.add(ready("a", "harmful", "", 0))?
+            let _ = work(short)
+            assert probe.count("act a") == 1
+            assert state_of("a")? is State.Held { why: Why.Unclear, .. }
+        }
+    }
+}

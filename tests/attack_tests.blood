@@ -1,0 +1,594 @@
+/// The attacks that broke the first version of this package on 28 December 2026. Each test says what must be true.
+namespace owed
+
+/// Everything that a person or the journal has heard about `word`.
+fn heard(word: str) -> u64 needs { probe.Outside } {
+    let n: u64 = 0
+    for l in probe.Outside.lines() { if (l.starts_with("tell") || l.starts_with("alarm")) && l.contains(word) { n += 1 } }
+    n
+}
+
+fn show_world() needs { probe.Outside } { for l in probe.Outside.lines() { dbg(l.clone()) } }
+
+// --- After a person answers -------------------------------------------------------------------------
+
+test "attack 01: a person says that the wake-up arrived, and the draft that follows still comes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable } {
+            let _ = daemon.incoming("m1", "lunch?")?
+            for i in 0..40 {
+                provide { probe.Ahead(i.to_i64() * 7_200_000), Wakes(Outcome.Unclear { note: "the connection broke" }), Scripted } { let _ = work(daemon.rule_of) }
+            }
+            let .Some(w) = Shelf.read("wake:m1")? else { assert false; return }
+            assert w.state is State.Held { why: Why.Unclear, .. }
+            provide { Wakes(Outcome.Worked { result: "" }), Scripted } { assert answer("wake:m1", w.version, Answer.Arrived)? == Reply.Taken }
+            provide { Always(Outcome.Worked { result: "" }), Scripted } { let _ = work(daemon.rule_of) }
+            assert state_of("wake:m1")? == State.Done
+            show_world()
+            dbg("open items left: ${Shelf.unfinished()?.len()}, lines that name the draft: ${heard("draft")}")
+            assert Shelf.read("draft:wake:m1")? is .Some(_) || heard("draft") > 0
+        }
+    }
+}
+
+/// The daemon's own work that follows a wake-up.
+layer Wakes(outcome: Outcome): Script {
+    fn next(_item: Item) -> Outcome { outcome.clone() }
+    fn follow(item: Item, _result: Option<str>) -> Vec<Item> { daemon.after_wake(item) }
+}
+
+/// The limit passes during the act. A second worker sees it, the person is asked and says "do it again".
+layer YesWhileItRuns: Script needs { Shelf, probe.Outside, std.sys.Clock } {
+    fn next(item: Item) -> Outcome {
+        if probe.count("act ${item.id}") == 1 {
+            provide { probe.Ahead(600_000), Always(Outcome.Worked { result: "" }), Scripted } {
+                let _ = work(rules)
+                let _ = work(rules)
+                let given = try { answer(item.id, item.version + 1, Answer.Yes)? is Reply.Taken } catch { NotSaved { .. } => false }
+                assert given
+            }
+        }
+        Outcome.Worked { result: "" }
+    }
+}
+
+test "attack 02: a send that is known to have worked doesn't go out again after an early yes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable } {
+            let _ = Shelf.add(ready("a", "harmful", "", 0))?
+            provide { YesWhileItRuns, Scripted } { let _ = work(rules) }
+            dbg("after the first act, before the second: ${state_of("a")?}")
+            assert probe.count("act a") == 1
+            provide { probe.Ahead(1_200_000), Always(Outcome.Worked { result: "" }), Scripted } { let _ = work(rules) }
+            show_world()
+            assert probe.count("act a") == 1
+        }
+    }
+}
+
+test "attack 03: a first try that may have happened is still 'may have happened' after a later refusal" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable } {
+            let _ = Shelf.add(ready("a", "harmless", "", 0))?
+            provide { Always(Outcome.Unclear { note: "the connection broke" }), Scripted } { let _ = work(rules) }
+            provide { probe.Ahead(7_200_000), Always(Outcome.Never { note: "exists already" }), Scripted } { let _ = work(rules); let _ = work(rules) }
+            let .Some(i) = Shelf.read("a")? else { assert false; return }
+            dbg("${i.state}, note: ${i.note}")
+            provide { Always(Outcome.Worked { result: "" }), Scripted } { assert answer("a", i.version, Answer.Arrived)? == Reply.Taken }
+        }
+    }
+}
+
+test "attack 04: a yes that comes a month late is not carried out as if it were fresh" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, Always(Outcome.Worked { result: "" }), Scripted } {
+            let _ = Shelf.add(needs_yes("draft", "harmful", "see you at 5 today"))?
+            for day in 0..31 { provide { probe.Ahead(day.to_i64() * 86_400_000) } { let _ = work(rules) } }
+            dbg("notices in 30 days: ${probe.count("tell draft")}")
+            provide { probe.Ahead(30 * 86_400_000) } {
+                let taken = answer("draft", 1, Answer.Yes)?
+                let _ = work(rules)
+                dbg("the late yes counted: $taken, sent ${probe.count("act draft")}")
+            }
+            assert probe.count("tell draft") > 1 || probe.count("act draft") == 0
+        }
+    }
+}
+
+test "attack 05: each answer says what came of it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, Always(Outcome.Worked { result: "" }), Scripted } {
+            let _ = Shelf.add(needs_yes("a", "harmful", "5"))?
+            let _ = Shelf.add(needs_yes("b", "harmful", "5"))?
+            assert edit("b", 1, "6")? == Reply.Taken
+            assert answer("a", 1, Answer.Yes)? == Reply.Taken
+            assert answer("a", 1, Answer.Yes)? == Reply.Settled
+            assert answer("b", 1, Answer.Yes)? == Reply.Changed
+            assert answer("no such item", 1, Answer.Yes)? == Reply.Missing
+            let _ = work(rules)
+            assert probe.count("act a") == 1 && probe.count("act b") == 0
+        }
+    }
+}
+
+// --- What an author gets wrong without being told ---------------------------------------------------
+
+/// The next page has the id of the page before it.
+layer NextPage: Script {
+    fn next(_item: Item) -> Outcome { Outcome.Worked { result: "" } }
+    fn follow(item: Item, _result: Option<str>) -> Vec<Item> { [ready(item.id, "harmful", "page 2", 0)] }
+}
+
+test "attack 06: a follow-up whose id is taken is not lost in silence" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, NextPage, Scripted } {
+            let _ = Shelf.add(ready("poll", "harmful", "page 1", 0))?
+            let _ = work(rules)
+            assert state_of("poll")? == State.Done
+            assert probe.count("alarm poll: what follows from it wasn't added, because the list has poll already") == 1
+        }
+    }
+}
+
+/// A table of one's own that forgets the follow-up items.
+layer DropsFollow: Shelf needs { Shelf } {
+    fn add(item: Item) -> bool fails { NotSaved } { Shelf.add(item)? }
+    fn read(id: str) -> Option<Item> fails { NotSaved } { Shelf.read(id)? }
+    fn unfinished() -> Vec<Found> fails { NotSaved } { Shelf.unfinished()? }
+    fn swap(seen: Item, next: Item, _follow: [Item]) -> Swap fails { NotSaved } { Shelf.swap(seen, next, [])? }
+}
+
+/// A table of one's own whose list leaves out the items that nobody has begun, as `WHERE state <> 'ready'` would.
+layer HidesReady: Shelf needs { Shelf } {
+    fn add(item: Item) -> bool fails { NotSaved } { Shelf.add(item)? }
+    fn read(id: str) -> Option<Item> fails { NotSaved } { Shelf.read(id)? }
+    fn unfinished() -> Vec<Found> fails { NotSaved } {
+        let out: Vec<Found> = []
+        for f in Shelf.unfinished()? { if f is Found.Item { item } && !(item.state is State.Ready { .. }) { out.push(Found.Item { item: item.clone() }) } }
+        out
+    }
+    fn swap(seen: Item, next: Item, follow: [Item]) -> Swap fails { NotSaved } { Shelf.swap(seen, next, follow)? }
+}
+
+test "attacks 08 and 09: shelf_faults finds a table that forgets what follows, and one that hides ready items" {
+    let sample = ready("a", "k", "", 0)
+    let states = [State.Ready { at: 1 }, State.Done]
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } { owed.sql.prepare_sqlite()?; provide { owed.sql.SqliteTable, DropsFollow } { assert shelf_faults(sample, states, true)?.contains("${states[0]} to ${states[1]}: a swap forgets what follows") } }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } { owed.sql.prepare_sqlite()?; provide { owed.sql.SqliteTable, HidesReady } { assert shelf_faults(sample, states, true)?.contains("${states[0]} to ${states[1]}: its list of unfinished items is wrong") } }
+}
+
+/// The program's own next statement fails, so its transaction is rolled back. The caller tries again.
+fn act_and_break_off() needs { sql.Db, sql.sqlite.Sqlite, probe.Outside, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } { provide { owed.sql.SqliteTable, Always(Outcome.Worked { result: "" }), Scripted } {
+            let _ = act_now("a", "harmful", "", Rule { twice: Twice.Harmful }) ?? false
+        } }
+        let _ = tx.exec(sql"INSERT INTO no_such_table(x) VALUES(1)")?
+    }?
+}
+
+test "attack 10: a claim inside the caller's own transaction can't be taken back after the send" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        for _ in 0..2 {
+            act_and_break_off() ?? ()
+        }
+        show_world()
+        assert probe.count("act a") <= 1
+    }
+}
+
+// --- Limits -----------------------------------------------------------------------------------------
+
+/// The notice goes to a service that never answers.
+layer TellHangs: Hands needs { std.tasks.Tasks, probe.Outside } {
+    fn act(item: Item, _within_ms: i64) -> Outcome { probe.Outside.note("act ${item.id}"); Outcome.Worked { result: "" } }
+    fn follow(_item: Item, _result: Option<str>) -> Vec<Item> { [] }
+    fn tell(item: Item, _within_ms: i64) -> bool { probe.Outside.note("tell ${item.id}"); let _ = try std.tasks.sleep(std.time.Duration { ns: 60_000_000_000 }); true }
+    fn alarm(line: str) { probe.Outside.note("alarm $line") }
+}
+
+test "attack 11: a notice that never gets an answer doesn't stop the loop" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, TellHangs, InTime } {
+            let _ = Shelf.add(needs_yes("a", "harmful", ""))?
+            let _ = Shelf.add(ready("b", "harmful", "", 1))?
+            // Ten times the limit that `InTime` promises.
+            let ended = try { with_timeout(std.time.Duration { ns: 3_000_000_000 }) { let _ = work(short); true } } catch { std.tasks.Timeout => false }
+            show_world()
+            dbg("the pass ended by itself: $ended")
+            assert ended && probe.count("act b") == 1
+        }
+    }
+}
+
+test "attack 12: a short outage doesn't leave every message to the user" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable } {
+            for i in 0..20 { let _ = daemon.incoming("m$i", "hello")? }
+            // A pass each minute. The outside is away for the first ten minutes.
+            for minute in 0..600 {
+                let outcome = if minute < 10 { Outcome.NotYet { note: "offline" } } else { Outcome.Worked { result: "" } }
+                provide { probe.Ahead(minute.to_i64() * 60_000), Always(outcome), Scripted } { let _ = work(daemon.rule_of) }
+            }
+            let stuck: u64 = 0
+            for f in Shelf.unfinished()? { if f is Found.Item { item } && item.state is State.Held { why: Why.Stuck, .. } { stuck += 1 } }
+            dbg("ten hours later: $stuck of 20 wait for the user, notices ${heard("tell wake")}")
+            assert stuck == 0
+        }
+    }
+}
+
+// --- The table ----------------------------------------------------------------------------------------
+
+test "attack 13: one damaged row doesn't stop all the others" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, Always(Outcome.Worked { result: "" }), Scripted } {
+            let _ = Shelf.add(ready("good", "harmful", "", 0))?
+            let _ = Shelf.add(ready("bad", "harmful", "", 0))?
+            assert (sql"UPDATE owed SET at = 'soon' WHERE id = 'bad'".exec() ?? -1) == -1
+            let _ = work(rules)
+            show_world()
+            assert probe.count("act good") == 1
+        }
+    }
+}
+
+test "attack 14: the next save after a full disk sets again what a power cut needs" {
+    let lost: u64 = 0
+    let failed: u64 = 0
+    let seen: i64 = 0
+    for room in 0..60 {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, probe.Outside.Memory } { provide { std.sys.SimFs } {
+            provide { sql.sqlite.Open("/f.db", .{}) } { owed.sql.prepare_sqlite()? }
+            provide { sql.sqlite.Open("/f.db", .{}) } {
+                owed.sql.prepare_sqlite()?
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+                let used = probe.used("/f.db")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + room * 512 + 1 })
+                provide { owed.sql.SqliteTable } {
+                    if !(try { Shelf.add(ready("a", "harmful", "hello", 0))? } catch { NotSaved { .. } => false }) { failed += 1 }
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                provide { owed.sql.SqliteTable } { let _ = Shelf.add(ready("b", "harmful", "", 0))? }
+                let mode: i64 = sql.sqlite.Sqlite.pragma_i64("synchronous") ?? 99
+                if mode != 2 { lost += 1; seen = mode }
+            }
+        } }
+    }
+    dbg("the disk was full $failed times, and after $lost of them synchronous was no longer FULL (2) but $seen")
+    assert failed > 0
+    assert lost == 0
+}
+
+fn careless_run(ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, probe.Outside } fails { sql.Error, NotSaved } {
+    provide { probe.Ahead(ms) } { provide { sql.sqlite.Open("/t.db", .{}), Fate.Pretend(std.u64.MAX) } {
+        // The author creates the public `SQLITE_TABLE` with the program's own tables, and never hears of `prepare_sqlite`.
+        sql.exec_script(owed.sql.SQLITE_TABLE)?
+        provide { owed.sql.SqliteTable, probe.World } {
+            let _ = Shelf.add(ready("a", "draft", "hello", 0))?
+            let _ = work(daemon.rule_of)
+        }
+    } }
+}
+
+fn careless_lives() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, probe.Outside } fails { sql.Error, NotSaved } { for i in 1..=3 { careless_run(i.to_i64() * 7_200_000)? } }
+
+layer CarelessPowerCut: std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random, probe.Outside } {
+    fn setup() fails { std.sys.IoError } { probe.Outside.clear() }
+    fn run() fails { std.sys.IoError } { try { careless_run(0)? } catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, "/t.db") } }
+    fn verify() -> bool fails { std.sys.IoError } {
+        // A cut can leave a file that the program refuses to go on with. Then it sends nothing more.
+        careless_lives() ?? ()
+        probe.count("act a") <= 1
+    }
+}
+
+@timeout(ms: 600000)
+test "attack 15: a program that creates the table without prepare_sqlite is told, or sends once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, probe.Outside.Memory } { provide { std.sys.SimFs } { provide { CarelessPowerCut } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        dbg("${sweep.edges()} writes, ${sweep.checks()} power cuts, first bad ${sweep.first_bad().0}")
+        assert sweep.passed()
+    } } }
+}
+
+// --- Two workers on one file ----------------------------------------------------------------------------
+
+/// Acts slowly enough for the two to overlap, and says which of them it is.
+layer Named(name: str): Hands needs { probe.Outside, std.sys.Clock } {
+    fn act(item: Item, _within_ms: i64) -> Outcome {
+        probe.Outside.note("act ${item.id}")
+        probe.Outside.note("by $name")
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        Outcome.Worked { result: "" }
+    }
+    fn follow(_item: Item, _result: Option<str>) -> Vec<Item> { [] }
+    fn tell(item: Item, _within_ms: i64) -> bool { probe.Outside.note("tell ${item.id}"); true }
+    fn alarm(line: str) { probe.Outside.note("alarm $line") }
+}
+
+fn worker(db: str, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, probe.Outside } fails { sql.Error } {
+    provide { sql.sqlite.Open(db, .{}) } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, Named(name) } { for _ in 0..3 { let _ = work(rules) } }
+    }
+}
+
+fn fill(db: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, NotSaved } {
+    provide { sql.sqlite.Open(db, .{}) } { owed.sql.prepare_sqlite()?; provide { owed.sql.SqliteTable } { for i in 0..200 { let _ = Shelf.add(ready("i$i.", "harmful", "", 0))? } } }
+}
+
+fn both_workers(db: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, probe.Outside } fails { sql.Error, NotSaved } {
+    fill(db)?
+    scope {
+        let one = fork { worker(db, "one")? }
+        let two = fork { worker(db, "two")? }
+        let (a, b) = (one.join(), two.join())
+        a?
+        b?
+    }
+}
+
+@timeout(ms: 600000)
+test "attack 16: two connections on one file at the same moment do each of 200 items once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, probe.Outside.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("attack")?
+        let ran: Option<()> = try both_workers("${dir.path()}/two.db")
+        std.r#test.TempDir.close(move dir)?
+        assert ran is .Some(_)
+        let wrong: u64 = 0
+        for i in 0..200 { if probe.count("act i$i.") != 1 { wrong += 1 } }
+        dbg("items not done exactly once: $wrong, alarms: ${heard("i")}, done by one ${probe.count("by one")}, by two ${probe.count("by two")}")
+        assert probe.count("by one") > 0 && probe.count("by two") > 0
+        assert wrong == 0
+    }
+}
+
+// --- Updates, old lists and notices that kill ---------------------------------------------------------------
+
+fn older(_kind: str) -> Option<Rule> { .None }
+
+test "attack 17: one pass of an older version doesn't leave the whole list to the user for good" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, Always(Outcome.Worked { result: "" }), Scripted } {
+            for i in 0..20 { let _ = daemon.incoming("m$i", "hello")? }
+            let _ = work(older)
+            for i in 1..10 { provide { probe.Ahead(i.to_i64() * 7_200_000) } { let _ = work(daemon.rule_of) } }
+            let done: u64 = 0
+            for i in 0..20 { if state_of("wake:m$i")? == State.Done { done += 1 } }
+            dbg("after the newer version is back: $done of 20 done, notices ${heard("tell wake")}")
+            assert done == 20
+        }
+    }
+}
+
+/// While the first act runs, the user says no to the second item of the same pass.
+layer NoMeanwhile: Script needs { Shelf, probe.Outside, std.sys.Clock } {
+    fn next(_item: Item) -> Outcome {
+        provide { Always(Outcome.Worked { result: "" }), Scripted } {
+        let given = try { answer("b", 1, Answer.No)? is Reply.Taken } catch { NotSaved { .. } => false }
+        assert given
+        }
+        Outcome.Worked { result: "" }
+    }
+}
+
+test "attack 18: nobody is asked about an item that was answered during the same pass" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable } {
+            let _ = Shelf.add(ready("a", "harmful", "", 0))?
+            let _ = Shelf.add(needs_yes("b", "harmful", ""))?
+            provide { NoMeanwhile, Scripted } { let _ = work(rules) }
+            show_world()
+            dbg("b: ${state_of("b")?}")
+            assert probe.count("tell b") == 0
+        }
+    }
+}
+
+/// A notice that kills the program, for example a trap while its text is put together.
+layer DiesTelling: Hands needs { Fate, probe.Outside } {
+    fn act(item: Item, _within_ms: i64) -> Outcome {
+        if !Fate.step() { return Outcome.Unclear { note: "the program is dead" } }
+        probe.Outside.note("act ${item.id}")
+        Outcome.Worked { result: "" }
+    }
+    fn follow(_item: Item, _result: Option<str>) -> Vec<Item> { [] }
+    fn tell(item: Item, _within_ms: i64) -> bool {
+        if Fate.dead() { return false }
+        probe.Outside.note("tell ${item.id} kills the program")
+        while Fate.step() {}
+        false
+    }
+    fn alarm(line: str) { if !Fate.dead() { probe.Outside.note("alarm $line") } }
+}
+
+test "attack 19: a notice that kills the program doesn't keep the rest of the list from being done" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable } {
+            let _ = Shelf.add(needs_yes("a", "harmful", ""))?
+            let _ = Shelf.add(ready("b", "harmful", "", 1))?
+        }
+        for i in 0..20 {
+            provide { probe.Ahead(i.to_i64() * 7_200_000), Fate.Pretend(10_000) } { provide { owed.sql.Mortal } { provide { owed.sql.SqliteTable, DiesTelling } { let _ = work(rules) } } }
+        }
+        dbg("20 starts: killed ${probe.count("tell a kills the program")} times, b done ${probe.count("act b")} times")
+        assert probe.count("act b") == 1
+    }
+}
+
+/// The disk is full for one moment in the life of a program, and later the power goes.
+fn full_once_run(ms: i64, full: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sim.Disk, probe.Outside } fails { sql.Error, NotSaved } {
+    provide { probe.Ahead(ms) } { provide { sql.sqlite.Open("/g.db", .{}), Fate.Pretend(std.u64.MAX) } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, probe.World } {
+            if full {
+                let used = probe.used("/g.db")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 })
+                let _ = try { Shelf.add(ready("other", "draft", "hello", 0))? } catch { NotSaved { .. } => false }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            }
+            let _ = Shelf.add(ready("a", "draft", "hello", 0))?
+            let _ = work(daemon.rule_of)
+        }
+    } }
+}
+
+fn full_lives() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sim.Disk, probe.Outside } fails { sql.Error, NotSaved } { for i in 1..=3 { full_once_run(i.to_i64() * 7_200_000, false)? } }
+
+layer FullThenPowerCut(full: bool): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random, probe.Outside } {
+    fn setup() fails { std.sys.IoError } { probe.Outside.clear() }
+    fn run() fails { std.sys.IoError } { try { full_once_run(0, full)? } catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, "/g.db") } }
+    fn verify() -> bool fails { std.sys.IoError } {
+        full_lives() ?? ()
+        probe.count("act a") <= 1
+    }
+}
+
+@timeout(ms: 600000)
+test "attack 20: after a disk that was full for a moment, a power cut still can't send twice" {
+    for full in [false, true] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, probe.Outside.Memory } { provide { std.sys.SimFs } { provide { FullThenPowerCut(full) } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            dbg("the disk was full before: $full. ${sweep.edges()} writes, ${sweep.checks()} power cuts, first bad ${sweep.first_bad().0}, passed ${sweep.passed()}")
+            assert sweep.passed()
+        } } }
+    }
+}
+
+// --- Attacks by others --------------------------------------------------------------------------------------
+
+layer Deaf: Hands needs { probe.Outside } {
+    fn act(_item: Item, _within_ms: i64) -> Outcome { Outcome.Worked { result: "" } }
+    fn follow(_item: Item, _result: Option<str>) -> Vec<Item> { [] }
+    fn tell(item: Item, _within_ms: i64) -> bool { probe.Outside.note("tell ${item.id}"); false }
+    fn alarm(_line: str) {}
+}
+
+test "a notice that can't go out waits before its next try, and the program knows when" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, Deaf } {
+            let _ = Shelf.add(needs_yes("a", "harmful", "hi"))?
+            for _ in 0..100 { assert work(rules) == .Some(now_ms() + 600_000) }
+            assert probe.count("tell a") == 1
+            provide { probe.Ahead(600_000) } { let _ = work(rules) }
+            assert probe.count("tell a") == 2
+        }
+    }
+}
+
+test "the program is told when something is owed next, and nothing is owed when all is done" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, Always(Outcome.Worked { result: "" }), Scripted } {
+            let later = now_ms() + 5_000
+            let _ = Shelf.add(ready("a", "harmful", "", later))?
+            let _ = Shelf.add(ready("b", "harmful", "", later + 1))?
+            assert work(rules) == .Some(later)
+            provide { probe.Ahead(5_001) } { assert work(rules) is .None }
+            assert probe.count("act a") == 1 && probe.count("act b") == 1
+        }
+    }
+}
+
+fn put_beside(table: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } { let _ = owed.sql.put(ready("a", "k", "", 0))? }
+        if table == "mail" { let _ = tx.exec(sql"INSERT INTO mail(id) VALUES('m')")? } else { let _ = tx.exec(sql"INSERT INTO no_such_table(id) VALUES('m')")? }
+    }?
+}
+
+test "an item is added in one transaction with the program's own row, or not at all" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        sql.exec_script("CREATE TABLE mail(id TEXT PRIMARY KEY)")?
+        for table in ["no_such_table", "mail"] {
+            put_beside(table) ?? ()
+            provide { owed.sql.SqliteTable } { assert (Shelf.read("a")? is .Some(_)) == (table == "mail") }
+        }
+    }
+}
+
+/// A worker that has read the list already, when it said `found`.
+layer ReadBefore(found: Item): Shelf needs { Shelf } {
+    fn add(item: Item) -> bool fails { NotSaved } { Shelf.add(item)? }
+    fn read(id: str) -> Option<Item> fails { NotSaved } { Shelf.read(id)? }
+    fn unfinished() -> Vec<Found> fails { NotSaved } { [Found.Item { item: found.clone() }] }
+    fn swap(seen: Item, next: Item, follow: [Item]) -> Swap fails { NotSaved } { Shelf.swap(seen, next, follow)? }
+}
+
+/// While one worker's notice goes out, another one works through the list that it read before.
+layer TellsBeside(found: Item): Hands needs { Shelf, probe.Outside, std.sys.Clock } {
+    fn act(_item: Item, _within_ms: i64) -> Outcome { Outcome.NotYet { note: "" } }
+    fn follow(_item: Item, _result: Option<str>) -> Vec<Item> { [] }
+    fn tell(item: Item, _within_ms: i64) -> bool {
+        probe.Outside.note("tell ${item.id}")
+        provide { ReadBefore(found), Always(Outcome.NotYet { note: "" }), Scripted } { let _ = work(rules) }
+        true
+    }
+    fn alarm(line: str) { probe.Outside.note("alarm $line") }
+}
+
+test "attack 21: two workers that read the list at the same moment tell the person once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable } {
+            let item = needs_yes("a", "harmful", "")
+            let _ = Shelf.add(item)?
+            provide { TellsBeside(item) } { let _ = work(rules) }
+            assert probe.count("tell a") == 1
+        }
+    }
+}
+
+/// Another worker notes that the person has heard, between the read and the save of an answer.
+layer ToldMeanwhile: Shelf needs { Shelf } {
+    let first: std.sync.Mutex<bool> = std.sync.Mutex.new<bool>(true)
+    fn add(item: Item) -> bool fails { NotSaved } { Shelf.add(item)? }
+    fn read(id: str) -> Option<Item> fails { NotSaved } {
+        let found = Shelf.read(id)?
+        let now = first.with { mut v => let was = v; v = false; was }
+        if now && found is .Some(item) && item.state is State.Held { why, tell_at } { let told = item.clone(); told.state = State.Held { why, tell_at: tell_at + 1 }; let _ = Shelf.swap(item, told, [])? }
+        found
+    }
+    fn unfinished() -> Vec<Found> fails { NotSaved } { Shelf.unfinished()? }
+    fn swap(seen: Item, next: Item, follow: [Item]) -> Swap fails { NotSaved } { Shelf.swap(seen, next, follow)? }
+}
+
+test "attack 22: an answer counts although the notice is noted at the same moment" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, probe.Outside.Memory, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, ToldMeanwhile, Always(Outcome.Worked { result: "" }), Scripted } {
+            let _ = Shelf.add(needs_yes("a", "harmful", ""))?
+            assert answer("a", 1, Answer.Yes)? == Reply.Taken
+            assert state_of("a")? is State.Ready { .. }
+        }
+    }
+}
+
+test "attack 23: each change is saved for a power cut, also on a connection that forgot the setting" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable } {
+            let item = ready("a", "harmful", "", 0)
+            let _ = Shelf.add(item)?
+            sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+            let _ = Shelf.swap(item, claimed(item, Rule { twice: Twice.Harmful }, 0), [])?
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+        }
+    }
+}

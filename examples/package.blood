@@ -1,0 +1,24 @@
+/// `examples`: a daemon and an outbox that use `owed`, and what the tests need to kill them. They are not part of `owed`.
+Package {
+    name: "examples"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_deps: [Dep { name: "c_check", source: .Git { url: "https://github.com/MaxFabian25/mac-readers.git", rev: "45ca0ac40fd5163493abc5abac0759576ed661ae", path: "c_check" }, caps: [.Env, .Fs, .Process], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["owed_db_*"]
+        common: Link {
+            c_sources: ["native.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["sqlite3"]
+        }
+    }
+    deps: [
+        Dep { name: "abi", source: .Blood }
+        Dep { name: "owed", caps: [.Clock, .Scheduler] }
+        Dep { name: "owed.sql", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

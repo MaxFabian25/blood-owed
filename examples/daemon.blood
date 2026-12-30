@@ -1,0 +1,27 @@
+/// A chat assistant in small: messages that wake a thread, with retries, and the answers that a thread drafts, which
+/// wait for the user's yes. It uses the ready-made table.
+namespace daemon
+
+pub fn rule_of(kind: str) -> Option<owed.Rule> {
+    match kind {
+        // A thread that is woken twice reads the same message twice, which costs little.
+        "wake" => .Some(owed.Rule { twice: owed.Twice.Harmless }),
+        // A person who gets the same answer twice notices.
+        "draft" => .Some(owed.Rule { twice: owed.Twice.Harmful }),
+        // A morning brief. Its id holds the day, so a second one that day is the same item.
+        "routine" => .Some(owed.Rule { twice: owed.Twice.Harmful, limit_ms: 900_000 }),
+        _ => .None,
+    }
+}
+
+/// A message came in. The mailbox may deliver it again after a restart, and the id makes that harmless.
+pub fn incoming(id: str, text: str) -> bool needs { owed.Shelf, std.sys.Clock } fails { owed.NotSaved } {
+    owed.Shelf.add(owed.ready("wake:$id", "wake", text, owed.now_ms()))?
+}
+
+/// The work that follows once the thread is awake, also when a person says that it is.
+pub fn after_wake(item: owed.Item) -> Vec<owed.Item> { [owed.needs_yes("draft:${item.id}", "draft", "answer to ${item.body}")] }
+
+pub fn routine(name: str, day: str) -> bool needs { owed.Shelf, std.sys.Clock } fails { owed.NotSaved } {
+    owed.Shelf.add(owed.ready("routine:$name:$day", "routine", name, owed.now_ms()))?
+}

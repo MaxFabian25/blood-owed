@@ -1,0 +1,94 @@
+/// For tests: stops a program at a chosen point, so that a test can start it again, and checks a table of one's own.
+namespace owed
+
+/// Counts the points at which a program can die.
+pub service Fate {
+    /// Comes before each database call and each act. `false` once the program is dead.
+    fn step() -> bool
+    fn steps() -> u64
+    fn dead() -> bool
+}
+
+/// Dies after step `at` inside the test's own process: from then on every database call fails and no act reaches the
+/// outside. A dead program can still close its file, which a kill can't. `probe.Kill` in `examples` sends
+/// a real SIGKILL, and isn't here because the core would then need `.Process`.
+pub layer Fate.Pretend(at: u64): Fate {
+    let n: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    fn step() -> bool { n.with { mut v => v += 1; v <= at } }
+    fn steps() -> u64 { n.with { mut v => v } }
+    fn dead() -> bool { n.with { mut v => v > at } }
+}
+
+/// Puts a point to die before each call of a `Shelf`, for a table of one's own whose database has no such points.
+pub layer Mortal: Shelf needs { Shelf, Fate } {
+    fn add(item: Item) -> bool fails { NotSaved } { alive()?; Shelf.add(item)? }
+    fn read(id: str) -> Option<Item> fails { NotSaved } { alive()?; Shelf.read(id)? }
+    fn unfinished() -> Vec<Found> fails { NotSaved } { alive()?; Shelf.unfinished()? }
+    fn swap(seen: Item, next: Item, follow: [Item]) -> Swap fails { NotSaved } { alive()?; Shelf.swap(seen, next, follow)? }
+}
+
+priv fn alive() needs { Fate } fails { NotSaved } { if !Fate.step() { fail NotSaved { why: "the program is dead" } } }
+
+/// What a `Shelf` over a program's own table gets wrong. `sample` is an item that the table can hold, `states` are all
+/// the states that it can hold, and `follows` says whether it can hold work that follows from other work. Each program
+/// with a table of its own runs this once in its tests.
+pub fn shelf_faults(sample: Item, states: [State], follows: bool) -> Vec<str> needs { Shelf } fails { NotSaved } {
+    let faults: Vec<str> = []
+    if states.len() < 2 { faults.push("this check needs every state that the table can hold") }
+    for i: u64 in 0..states.len() {
+        for j: u64 in 0..states.len() {
+            for f in pair_faults(of_sample(sample, "$i-$j", states[i]), states[j], follows)? { faults.push("${states[i]} to ${states[j]}: $f") }
+        }
+    }
+    faults
+}
+
+priv fn of_sample(sample: Item, id: str, state: State) -> Item {
+    let item = sample.clone()
+    item.id = "${sample.id}-$id"
+    item.state = state
+    item
+}
+
+priv fn lists(id: str) -> bool needs { Shelf } fails { NotSaved } {
+    for f in Shelf.unfinished()? { if f is Found.Item { item } && item.id == id { return true } }
+    false
+}
+
+priv fn holds(item: Item) -> bool needs { Shelf } fails { NotSaved } { Shelf.read(item.id)? is .Some(same) && same == item }
+
+priv fn is_open(s: State) -> bool { !(s is State.Done) && !(s is State.Dropped) }
+
+priv fn pair_faults(item: Item, to: State, follows: bool) -> Vec<str> needs { Shelf } fails { NotSaved } {
+    let faults: Vec<str> = []
+    let next = item.clone()
+    next.state = to
+    next.version = item.version + 1
+    next.note = "changed"
+    let after: Vec<Item> = if follows { [of_sample(item, "follow", item.state)] } else { [] }
+    if Shelf.read(item.id)? is .Some(_) { faults.push("it reads an item that nobody added") }
+    if !Shelf.add(item)? { faults.push("it refuses a new item") }
+    if !holds(item)? { faults.push("it doesn't give back what it was given") }
+    if lists(item.id)? != is_open(item.state) { faults.push("its list of unfinished items is wrong") }
+    if Shelf.add(next)? { faults.push("it takes the same id twice") }
+    if !holds(item)? { faults.push("a second add changed the item") }
+    let newer = item.clone()
+    newer.version = item.version + 1
+    if Shelf.swap(newer, next, after)? is Swap.Saved { .. } { faults.push("it swaps over a version that it doesn't hold") }
+    if item.state is State.Held { why, tell_at } {
+        let told = item.clone()
+        told.state = State.Held { why, tell_at: tell_at + 1 }
+        if Shelf.swap(told, next, after)? is Swap.Saved { .. } { faults.push("it swaps over a notice that it doesn't hold") }
+    }
+    if !holds(item)? { faults.push("a refused swap changed the item") }
+    for a in after { if Shelf.read(a.id)? is .Some(_) { faults.push("a refused swap added what follows") } }
+    if !(Shelf.swap(item, next, after)? is Swap.Saved { taken } && taken.len() == 0) { faults.push("it refuses a good swap") }
+    if !holds(next)? { faults.push("a swap doesn't save all of the item") }
+    if lists(next.id)? != is_open(next.state) { faults.push("after a swap, its list of unfinished items is wrong") }
+    for a in after { if !holds(a)? { faults.push("a swap forgets what follows") } }
+    if Shelf.swap(item, next, [])? is Swap.Saved { .. } { faults.push("it swaps the same version twice") }
+    let last = next.clone()
+    last.version = next.version + 1
+    if follows && !(Shelf.swap(next, last, after)? is Swap.Saved { taken } && taken.len() == 1) { faults.push("it doesn't say that the id of what follows is taken") }
+    faults
+}

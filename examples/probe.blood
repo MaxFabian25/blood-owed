@@ -1,0 +1,157 @@
+/// The example programs as a test or a kill runs them, and what must be true of the world afterwards.
+namespace probe
+
+/// The world outside the program. It outlives the program and every power cut.
+pub service Outside {
+    fn note(line: str)
+    fn lines() -> Vec<str>
+    fn clear()
+}
+
+pub layer Outside.Memory: Outside {
+    let all: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn note(line: str) { all.with { mut v => v.push(line.clone()) } }
+    fn lines() -> Vec<str> { all.with { mut v => v.clone() } }
+    fn clear() { all.with { mut v => v.clear() } }
+}
+
+pub layer Outside.File(path: str): Outside needs { std.sys.Fs } {
+    fn note(line: str) {
+        try {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))?
+        } catch { std.sys.IoError { .. } => { assert false } }
+    }
+    fn lines() -> Vec<str> { (std.sys.Fs.read_text(path) ?? "").lines() }
+    fn clear() { std.sys.Fs.remove(path) ?? () }
+}
+
+/// What the outside does depends on the first word of the body: "lost" arrives without an answer, "refuse" is refused,
+/// "never" is refused for good, and all else works.
+pub layer World: owed.Hands needs { owed.Fate, Outside } {
+    fn act(item: owed.Item, _within_ms: i64) -> owed.Outcome {
+        if !owed.Fate.step() { return owed.Outcome.Unclear { note: "the program is dead" } }
+        if item.body.starts_with("refuse") { Outside.note("refused ${item.id}"); return owed.Outcome.NotYet { note: "busy" } }
+        if item.body.starts_with("never") { Outside.note("refused ${item.id}"); return owed.Outcome.Never { note: "no such chat" } }
+        Outside.note("act ${item.id}")
+        if item.body.starts_with("lost") { return owed.Outcome.Unclear { note: "the connection broke" } }
+        owed.Outcome.Worked { result: "" }
+    }
+    fn follow(item: owed.Item, _result: Option<str>) -> Vec<owed.Item> { if item.kind == "wake" { daemon.after_wake(item) } else { [] } }
+    fn tell(item: owed.Item, _within_ms: i64) -> bool {
+        if !owed.Fate.step() { return false }
+        let why = if item.state is owed.State.Held { why, .. } { why.name() } else { "?" }
+        Outside.note("tell $why ${item.id}")
+        true
+    }
+    fn alarm(line: str) { if !owed.Fate.dead() { Outside.note("alarm $line") } }
+}
+
+/// Dies after step `at` with SIGKILL.
+pub layer Kill(at: u64): owed.Fate needs { std.sys.Process } {
+    let n: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    fn step() -> bool {
+        let v = n.with { mut v => v += 1; v }
+        if v > at {
+            std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9) ?? ()
+            std.sys.Process.exit(9)
+        }
+        true
+    }
+    fn steps() -> u64 { n.with { mut v => v } }
+    fn dead() -> bool { false }
+}
+
+/// The time of day, moved on by `ms`.
+pub layer Ahead(ms: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + ms * 1_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+pub fn count(line: str) -> u64 needs { Outside } {
+    let n: u64 = 0
+    for l in Outside.lines() { if l == line { n += 1 } }
+    n
+}
+
+/// One life of the bridge: the user has tapped once, and whoever sent the tap tries again after a restart.
+pub fn bridge_life(text: str) needs { owed.Shelf, owed.Hands, std.sys.Clock } fails { owed.NotSaved } {
+    let _ = whatsapp.send("tap", text)?
+    let _ = owed.work(whatsapp.rule_of)
+}
+
+pub fn bridge_on_sqlite(text: str) needs { sql.Db, sql.sqlite.Sqlite, owed.Fate, Outside, std.sys.Clock } fails { sql.Error, owed.NotSaved } {
+    provide { owed.sql.Mortal } {
+        whatsapp.prepare()?
+        provide { whatsapp.Outbox("chat"), World } { bridge_life(text)? }
+    }
+}
+
+/// What is wrong once the bridge has come to rest. `text` starts with "lost" when the answer never comes.
+pub fn bridge_faults(text: str) -> Vec<str> needs { owed.Shelf, Outside } fails { owed.NotSaved } {
+    let faults: Vec<str> = []
+    let sent = count("act tap")
+    if sent > 1 { faults.push("the message went out $sent times") }
+    let .Some(item) = owed.Shelf.read("tap")? else { faults.push("the tap was lost"); return faults }
+    match item.state {
+        owed.State.Done => if sent != 1 || text.starts_with("lost") { faults.push("it says sent, and nobody can know that") },
+        owed.State.Held { why: owed.Why.Unclear, tell_at } if tell_at > 0 => if count("tell unclear tap") == 0 { faults.push("nobody was told") },
+        s => faults.push("it doesn't rest: $s"),
+    }
+    faults
+}
+
+/// One life of the daemon: the mailbox gives the same message again after each start, and the user says yes to each
+/// draft that they have been shown.
+pub fn daemon_life() needs { owed.Shelf, owed.Hands, std.sys.Clock } fails { owed.NotSaved } {
+    let _ = daemon.incoming("m1", "lunch?")?
+    let _ = daemon.routine("brief", "2026-12-28")?
+    let _ = owed.work(daemon.rule_of)
+    let _ = owed.work(daemon.rule_of)
+    for f in owed.Shelf.unfinished()? {
+        if f is owed.Found.Item { item } && item.state is owed.State.Held { why: owed.Why.Approve, tell_at } && tell_at > 0 {
+            let _ = owed.answer(item.id, item.version, owed.Answer.Yes)?
+        }
+    }
+    let _ = owed.work(daemon.rule_of)
+}
+
+pub fn daemon_on_sqlite() needs { sql.Db, sql.sqlite.Sqlite, owed.Fate, Outside, std.sys.Clock } fails { sql.Error, owed.NotSaved } {
+    provide { owed.sql.Mortal } {
+        owed.sql.prepare_sqlite()?
+        provide { owed.sql.SqliteTable, World } { daemon_life()? }
+    }
+}
+
+pub fn daemon_on_postgres() needs { sql.Db, owed.Fate, Outside, std.sys.Clock } fails { sql.Error, owed.NotSaved } {
+    provide { owed.sql.Mortal } {
+        owed.sql.prepare_postgres()?
+        provide { owed.sql.PostgresTable, World } { daemon_life()? }
+    }
+}
+
+pub fn daemon_faults() -> Vec<str> needs { owed.Shelf, Outside } fails { owed.NotSaved } {
+    let faults: Vec<str> = []
+    if count("act wake:m1") == 0 { faults.push("the message never woke the thread") }
+    let shown = false
+    for l in Outside.lines() {
+        if l == "tell approve draft:wake:m1" { shown = true }
+        if l == "act draft:wake:m1" && !shown { faults.push("the draft went out before the user saw it") }
+        if l.starts_with("alarm") { faults.push(l.clone()) }
+    }
+    if !(owed.Shelf.read("wake:m1")? is .Some(w) && w.state is owed.State.Done) { faults.push("the message is still open") }
+    for id in ["draft:wake:m1", "routine:brief:2026-12-28"] {
+        let sent = count("act $id")
+        if sent > 1 { faults.push("$id happened $sent times") }
+        let .Some(item) = owed.Shelf.read(id)? else { faults.push("$id was lost"); continue }
+        match item.state {
+            owed.State.Done => if sent != 1 { faults.push("$id says done, and it never happened") },
+            owed.State.Held { why: owed.Why.Unclear, tell_at } if tell_at > 0 => if count("tell unclear $id") == 0 { faults.push("nobody was told about $id") },
+            s => faults.push("$id doesn't rest: $s"),
+        }
+    }
+    faults
+}

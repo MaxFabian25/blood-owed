@@ -1,0 +1,25 @@
+/// For tests: a database that dies at a chosen step.
+namespace owed.sql
+
+/// Puts a point to die before every database call, those inside a transaction included.
+pub layer Mortal: sql.Db needs { sql.Db, owed.Fate } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if !owed.Fate.step() { fail sql.Error.Connection }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        if !owed.Fate.step() { fail sql.Error.Connection }
+        sql.Db.exec_script(s)?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if !owed.Fate.step() { fail sql.Error.Connection }
+        sql.Db.begin(mode)?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        if !owed.Fate.step() { fail sql.Error.Connection }
+        sql.Db.commit(tx_id)?
+    }
+    /// A dead program can't roll back, but SQLite does the same when the file is opened again.
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+}
