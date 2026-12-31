@@ -53,4 +53,18 @@ jobs:
       - name: Check that a pull request adds no code outside Effect
         if: github.event_name == 'pull_request'
         run: bunx --no-install --bun effect-config ratchet
+      # GitHub's machines start empty. The store of the last run on `main` saves the checks and the tests that nothing changed.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: store
+        with:
+          path: ${{ runner.temp }}/blood-store
+          key: blood-store-${{ matrix.target }}-${{ hashFiles('scripts/blood.ts') }}-${{ hashFiles('**/*.blood', 'package.lock') }}
+          restore-keys: blood-store-${{ matrix.target }}-${{ hashFiles('scripts/blood.ts') }}-
       - run: bun run verify
+        env:
+          BLOOD_DB: ${{ runner.temp }}/blood-store
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.store.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/blood-store
+          key: ${{ steps.store.outputs.cache-primary-key }}
