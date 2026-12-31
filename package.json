@@ -9,7 +9,7 @@
     "blood": "bun scripts/blood.ts",
     "build": "bun scripts/build.ts",
     "test": "bun run blood test && bun run build && bun test",
-    "check": "bun run check:c && bun run blood check && bun run blood lint && effect-tsgo oxlint --type-aware --type-check",
+    "check": "bun run check:c && bun scripts/caps.ts && bun run blood check && bun run blood lint --dead && effect-tsgo oxlint --type-aware --type-check",
     "check:c": "cc -std=c11 -fsyntax-only -Wall -Wextra -Wconversion -Wshadow -Wundef -Wcast-qual -Wstrict-prototypes -Werror examples/native.c",
     "format": "bun fmt",
     "format:check": "bun fmt --check",
