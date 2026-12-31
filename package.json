@@ -20,7 +20,7 @@
   },
   "devDependencies": {
     "@types/bun": "1.5.0",
-    "effect-config": "github:MaxFabian25/effect-config#518271c4971497167a3df656bbfc9e17ff87db3b"
+    "effect-config": "github:MaxFabian25/effect-config#b9afa0d88eaaace46d40e044809b7ddf9853dc6d"
   },
   "optionalDependencies": {
     "@embedded-postgres/darwin-arm64": "18.7.0-beta.19",
