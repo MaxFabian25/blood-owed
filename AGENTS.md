@@ -41,6 +41,6 @@ Verify changes with `bun run verify`. The first run downloads the pinned compile
 - **Integer overflow traps in release builds too.** Check a bound before the sum.
 - **Two builds at once need separate stores.** Set `BLOOD_DB` to a folder of its own for each.
 
-## Goal
+## Design principles
 
-[GOALS.md](GOALS.md) says what success is for this project. Read it before you choose between two ways or propose new work.
+[PRINCIPLES.md](PRINCIPLES.md) says what this project builds and what it gives up for that. Read it before you choose between two ways or propose new work.
